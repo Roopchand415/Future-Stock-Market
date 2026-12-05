@@ -56,6 +56,8 @@ class TTLCache:
 
 # Pre-configured global cache instances
 market_data_cache = TTLCache(default_ttl=60, max_size=300)     # 60 seconds for live OHLCV & price stats
+history_cache = TTLCache(default_ttl=60, max_size=200)         # 60 seconds for raw DataFrame history
+backtest_cache = TTLCache(default_ttl=1800, max_size=200)      # 30 minutes for walk-forward backtest metrics
 sentiment_cache = TTLCache(default_ttl=900, max_size=200)      # 15 minutes for news sentiment analysis
 model_cache = TTLCache(default_ttl=3600, max_size=100)         # 1 hour for trained model artifacts
 symbol_lookup_cache = TTLCache(default_ttl=86400, max_size=1000) # 24 hours for stock vs crypto classification

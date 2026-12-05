@@ -11,14 +11,27 @@ This takes prediction response time from ~20s → <0.5s for cached symbols.
 import os
 import time
 import hashlib
+import tempfile
 import joblib
 import logging
 
 logger = logging.getLogger(__name__)
 
-# Model store directory (inside backend/)
-_STORE_DIR = os.path.join(os.path.dirname(__file__), '..', 'model_cache')
-os.makedirs(_STORE_DIR, exist_ok=True)
+
+def _resolve_store_dir() -> str:
+    """Use /tmp on serverless platforms (read-only app dir), local dir otherwise."""
+    if os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME'):
+        return os.path.join(tempfile.gettempdir(), 'model_cache')
+    return os.path.join(os.path.dirname(__file__), '..', 'model_cache')
+
+
+# Model store directory
+_STORE_DIR = _resolve_store_dir()
+try:
+    os.makedirs(_STORE_DIR, exist_ok=True)
+except OSError:
+    _STORE_DIR = os.path.join(tempfile.gettempdir(), 'model_cache')
+    os.makedirs(_STORE_DIR, exist_ok=True)
 
 # TTL: 24 hours in seconds
 MODEL_TTL_SECONDS = 86400

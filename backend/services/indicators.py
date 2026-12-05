@@ -19,6 +19,7 @@ FEATURE_COLUMNS = [
     'RSI', 'MACD_Line', 'MACD_Signal', 'MACD_Diff',
     'BB_Width', 'BB_Percent', 'Return_1d', 'Return_3d',
     'Return_5d', 'Return_10d', 'ATR_Pct', 'Volume_Ratio',
+    'Volume_ZScore', 'Gap_Return',
     'Vol_Regime', 'DayOfWeek', 'Return_2d', 'Price_Momentum'
 ]
 
@@ -132,12 +133,23 @@ def calculate_indicators(df, drop_warmup=False, warmup_periods=35):
     else:
         df['DayOfWeek'] = 0.5
 
-    # 8. Volume Dynamics
+    # 8. Volume Dynamics & Overnight/Session Gap
     if 'Volume' in df.columns:
         df['Volume_SMA5'] = df['Volume'].rolling(window=5, min_periods=1).mean()
         df['Volume_Ratio'] = (df['Volume'] / (df['Volume_SMA5'] + 1e-9)).fillna(1.0).clip(0.1, 10.0)
+        vol_mean20 = df['Volume'].rolling(window=20, min_periods=5).mean()
+        vol_std20 = df['Volume'].rolling(window=20, min_periods=5).std().replace(0, np.nan)
+        df['Volume_ZScore'] = ((df['Volume'] - vol_mean20) / (vol_std20 + 1e-9)).fillna(0.0).clip(-3.0, 5.0)
     else:
         df['Volume_Ratio'] = 1.0
+        df['Volume_ZScore'] = 0.0
+
+    if 'Open' in df.columns:
+        safe_open = df['Open'].where(df['Open'] > 0, df['Close'])
+        safe_prev = prev_close.where(prev_close > 0, df['Close'])
+        df['Gap_Return'] = np.log(safe_open / (safe_prev + 1e-9)).fillna(0.0).clip(-0.2, 0.2)
+    else:
+        df['Gap_Return'] = 0.0
 
     if drop_warmup and len(df) > warmup_periods:
         df = df.iloc[warmup_periods:].copy().reset_index(drop=True)

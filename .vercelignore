@@ -1,0 +1,12 @@
+node_modules
+dist
+.pytest_cache
+backend/model_cache
+__pycache__
+*.pyc
+*.pyo
+*.joblib
+.env
+.env.local
+docs
+tests

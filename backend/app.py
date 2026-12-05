@@ -1,4 +1,5 @@
 import os
+import logging
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -10,9 +11,26 @@ import pandas as pd
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 
+from services.security import (
+    validate_symbol,
+    validate_interval,
+    get_allowed_origins,
+    apply_security_headers,
+    rate_limit
+)
+from services.market_hours import get_market_status
+from services.chatbot import extract_symbol_from_query, generate_conversational_reply
+
+logger = logging.getLogger(__name__)
+
 DIST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'dist'))
 app = Flask(__name__, static_folder=DIST_DIR, static_url_path='/')
-CORS(app)
+CORS(app, origins=get_allowed_origins())
+
+
+@app.after_request
+def _add_security_headers(response):
+    return apply_security_headers(response)
 
 # --------------------
 # Static SPA Serving
@@ -20,10 +38,15 @@ CORS(app)
 @app.route('/', defaults={'path': ''})
 @app.route('/<path:path>')
 def serve(path):
+    if path.startswith('api/'):
+        return jsonify({"error": "API endpoint not found"}), 404
     target = os.path.join(DIST_DIR, path)
     if path != "" and os.path.isfile(target):
         return app.send_static_file(path)
-    return app.send_static_file('index.html')
+    index_path = os.path.join(DIST_DIR, 'index.html')
+    if os.path.isfile(index_path):
+        return app.send_static_file('index.html')
+    return jsonify({"error": "Frontend build not found"}), 404
 
 
 # --------------------
@@ -75,6 +98,7 @@ from services.binance_api import (
 
 from services.cache import (
     market_data_cache,
+    history_cache,
     symbol_lookup_cache
 )
 
@@ -206,102 +230,119 @@ def fetch_gold_market_data(interval='1d', period='3y'):
     return hist, current_data, data_source
 
 
+def get_market_history(symbol, interval='1d'):
+    """
+    Unified, cached multi-asset OHLCV fetcher for Stocks, Crypto, and Gold.
+    Shares results in `history_cache` (60s TTL) across /api/stock, /api/predict,
+    /api/predict/gru, and /api/compare to eliminate redundant network calls.
+    """
+    cache_key = f"hist_{symbol}_{interval}"
+    cached = history_cache.get(cache_key)
+    if cached is not None:
+        return (
+            cached['hist'].copy(),
+            cached['current_data'],
+            cached['crypto_info'],
+            cached['data_source'],
+            cached['is_crypto']
+        )
+
+    is_crypto = is_crypto_symbol(symbol)
+    period = YF_PERIODS.get(interval, '3y')
+    hist = None
+    current_data = None
+    crypto_info = {"name": symbol}
+    data_source = None
+
+    if symbol in ('XAUUSD', 'GOLD', 'GC=F'):
+        crypto_info = {'name': 'Gold Spot (XAU/USD)'}
+        hist, current_data, data_source = fetch_gold_market_data(interval=interval, period=period)
+    elif is_crypto:
+        stats_24h = get_binance_24hr_stats(symbol)
+        hist = get_binance_klines(symbol, interval=interval, limit=500)
+
+        if hist is not None and not hist.empty:
+            data_source = "Binance API"
+            clean_sym = symbol.replace('-USD', '').replace('USDT', '')
+            crypto_info = {"name": f"{clean_sym}/USDT"}
+            if stats_24h:
+                current_data = {
+                    "price": stats_24h["price"],
+                    "change_24h": stats_24h["change_24h"],
+                    "volume_24h": stats_24h["volume_24h"]
+                }
+        else:
+            current_data = fetch_crypto_current_price(symbol)
+            crypto_info = get_crypto_info(symbol)
+            days_param = 30 if interval in ('1m', '5m', '15m') else 365
+            hist = fetch_crypto_historical_data(symbol, days=days_param)
+            data_source = "CoinGecko"
+
+        if hist is None or hist.empty:
+            try:
+                clean_sym = symbol.replace('-USD', '').upper().replace('USDT', '')
+                yf_sym = f"{clean_sym}-USD"
+                stock = yf.Ticker(yf_sym)
+                hist = stock.history(period=period, interval=interval)
+                if not hist.empty:
+                    hist.reset_index(inplace=True)
+                    data_source = "yfinance (Crypto Fallback)"
+                    crypto_info = {"name": f"{clean_sym}/USD"}
+                    latest_close = float(hist['Close'].iloc[-1])
+                    prev_close = float(hist['Close'].iloc[-2]) if len(hist) > 1 else latest_close
+                    change_pct = ((latest_close - prev_close) / prev_close) * 100.0 if prev_close != 0 else 0.0
+                    current_data = {
+                        "price": latest_close,
+                        "change_24h": round(change_pct, 2),
+                        "volume_24h": float(hist['Volume'].iloc[-1]) if len(hist) > 0 else 0.0
+                    }
+            except Exception as e:
+                logger.warning(f"yfinance crypto fallback failed for {symbol}: {e}")
+    else:
+        stock = yf.Ticker(symbol)
+        hist = stock.history(period=period, interval=interval)
+        if hist is not None and not hist.empty:
+            hist.reset_index(inplace=True)
+            data_source = "yfinance"
+            crypto_info = {"name": symbol}
+
+    if hist is not None and not hist.empty:
+        hist = process_dates(hist, interval=interval)
+        history_cache.set(cache_key, {
+            'hist': hist.copy(),
+            'current_data': current_data,
+            'crypto_info': crypto_info,
+            'data_source': data_source,
+            'is_crypto': is_crypto
+        }, ttl=60)
+
+    return hist, current_data, crypto_info, data_source, is_crypto
+
+
 # =====================================================================
 # Route: /api/stock/<symbol> (Full Historical & Analysis Payload)
 # =====================================================================
 
 @app.route('/api/stock/<symbol>', methods=['GET'])
+@rate_limit(max_requests=60, window_seconds=60, bucket='stock')
 def get_stock_data(symbol):
     try:
-        symbol = symbol.upper()
-        interval = request.args.get('interval', '1d')
-        if interval not in ('1m', '5m', '15m', '1h', '1d'):
-            interval = '1d'
+        try:
+            symbol = validate_symbol(symbol)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
+        interval = validate_interval(request.args.get('interval', '1d'))
 
         cache_key = f"stock_data_{symbol}_{interval}"
         cached_payload = market_data_cache.get(cache_key)
         if cached_payload is not None:
             return jsonify(cached_payload)
 
-        is_crypto = is_crypto_symbol(symbol)
-        period = YF_PERIODS.get(interval, '3y')
-
-        hist = None
-        current_data = None
-        crypto_info = {"name": symbol}
-        data_source = None
-
-        # -------------------------
-        # Case A: Gold Commodity
-        # -------------------------
-        if symbol in ('XAUUSD', 'GOLD', 'GC=F'):
-            crypto_info = {'name': 'Gold Spot (XAU/USD)'}
-            hist, current_data, data_source = fetch_gold_market_data(interval=interval, period=period)
-
-        # -------------------------
-        # Case B: Cryptocurrency
-        # -------------------------
-        elif is_crypto:
-            stats_24h = get_binance_24hr_stats(symbol)
-            hist = get_binance_klines(symbol, interval=interval)
-
-            if hist is not None and not hist.empty:
-                data_source = "Binance API"
-                clean_sym = symbol.replace('-USD', '').replace('USDT', '')
-                crypto_info = {"name": f"{clean_sym}/USDT"}
-                if stats_24h:
-                    current_data = {
-                        "price": stats_24h["price"],
-                        "change_24h": stats_24h["change_24h"],
-                        "volume_24h": stats_24h["volume_24h"]
-                    }
-            else:
-                # Fallback to CoinGecko
-                current_data = fetch_crypto_current_price(symbol)
-                crypto_info = get_crypto_info(symbol)
-                days_param = 30 if interval in ('1m', '5m', '15m') else 365
-                hist = fetch_crypto_historical_data(symbol, days=days_param)
-                data_source = "CoinGecko"
-
-            # Fallback to yfinance if both Binance and CoinGecko encounter rate limits
-            if hist is None or hist.empty:
-                try:
-                    clean_sym = symbol.replace('-USD', '').upper().replace('USDT', '')
-                    yf_sym = f"{clean_sym}-USD"
-                    stock = yf.Ticker(yf_sym)
-                    hist = stock.history(period=period, interval=interval)
-                    if not hist.empty:
-                        hist.reset_index(inplace=True)
-                        data_source = "yfinance (Crypto Fallback)"
-                        crypto_info = {"name": f"{clean_sym}/USD"}
-                        latest_close = float(hist['Close'].iloc[-1])
-                        prev_close = float(hist['Close'].iloc[-2]) if len(hist) > 1 else latest_close
-                        change_pct = ((latest_close - prev_close) / prev_close) * 100.0 if prev_close != 0 else 0.0
-                        current_data = {
-                            "price": latest_close,
-                            "change_24h": round(change_pct, 2),
-                            "volume_24h": float(hist['Volume'].iloc[-1]) if len(hist) > 0 else 0.0
-                        }
-                except Exception as e:
-                    print(f"yfinance crypto fallback failed for {symbol}: {e}")
-
-        # -------------------------
-        # Case C: Equities / Stocks
-        # -------------------------
-        else:
-            stock = yf.Ticker(symbol)
-            hist = stock.history(period=period, interval=interval)
-            if hist.empty:
-                return jsonify({"error": f"No market data found for ticker '{symbol}'"}), 404
-
-            hist.reset_index(inplace=True)
-            data_source = "yfinance"
-            crypto_info = {"name": symbol}
+        hist, current_data, crypto_info, data_source, is_crypto = get_market_history(symbol, interval=interval)
 
         if hist is None or hist.empty:
-            return jsonify({"error": f"No data found for symbol '{symbol}'"}), 404
-
-        hist = process_dates(hist, interval=interval)
+            return jsonify({"error": f"No market data found for ticker '{symbol}'"}), 404
 
         # Calculate Unified Indicators via Dedicated Module
         hist = calculate_indicators(hist, drop_warmup=False)
@@ -345,6 +386,7 @@ def get_stock_data(symbol):
             "risk_levels": risk_levels,
             "sentiment": sentiment_data,
             "data_source": data_source,
+            "market_status": get_market_status(symbol, is_crypto=is_crypto),
             "warning": None
         }
 
@@ -352,9 +394,9 @@ def get_stock_data(symbol):
         market_data_cache.set(cache_key, payload, ttl=60)
         return jsonify(payload)
 
-    except Exception as e:
-        print(f"Error in /api/stock: {e}")
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        logger.exception("Error in /api/stock")
+        return jsonify({"error": "Failed to fetch market data."}), 500
 
 
 # =====================================================================
@@ -362,9 +404,14 @@ def get_stock_data(symbol):
 # =====================================================================
 
 @app.route('/api/price/<symbol>', methods=['GET'])
+@rate_limit(max_requests=120, window_seconds=60, bucket='price')
 def get_price_only(symbol):
     try:
-        symbol = symbol.upper()
+        try:
+            symbol = validate_symbol(symbol)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
         cache_key = f"price_{symbol}"
         cached_p = market_data_cache.get(cache_key)
         if cached_p is not None:
@@ -399,8 +446,9 @@ def get_price_only(symbol):
 
         return jsonify({"error": "No price available"}), 404
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        logger.exception("Error in /api/price")
+        return jsonify({"error": "Failed to fetch price."}), 500
 
 
 # =====================================================================
@@ -408,47 +456,24 @@ def get_price_only(symbol):
 # =====================================================================
 
 @app.route('/api/predict/<symbol>', methods=['GET'])
+@rate_limit(max_requests=15, window_seconds=60, bucket='predict')
 def predict_stock(symbol):
     try:
+        try:
+            symbol = validate_symbol(symbol)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
         model_type = request.args.get('model', 'lstm')  # Default to Quant Hybrid Ensemble
-        symbol = symbol.upper()
-        interval = request.args.get('interval', '1d')
-        if interval not in ('1m', '5m', '15m', '1h', '1d'):
-            interval = '1d'
+        if model_type not in ('linear', 'lstm', 'ensemble'):
+            model_type = 'lstm'
+        interval = validate_interval(request.args.get('interval', '1d'))
 
-        is_crypto = is_crypto_symbol(symbol)
-        period = YF_PERIODS.get(interval, '3y')
-
-        hist = None
-
-        if symbol in ('XAUUSD', 'GOLD', 'GC=F'):
-            hist, _, _ = fetch_gold_market_data(interval=interval, period=period)
-        elif is_crypto:
-            hist = get_binance_klines(symbol, interval=interval, limit=500)
-            if hist is None or hist.empty:
-                hist = fetch_crypto_historical_data(symbol, days=365)
-            if hist is None or hist.empty:
-                clean_sym = symbol.replace('-USD', '').replace('USDT', '')
-                try:
-                    stock = yf.Ticker(f"{clean_sym}-USD")
-                    hist = stock.history(period=period, interval=interval)
-                    if not hist.empty:
-                        hist.reset_index(inplace=True)
-                except Exception:
-                    pass
-        else:
-            stock = yf.Ticker(symbol)
-            try:
-                hist = stock.history(period=period, interval=interval)
-                if not hist.empty:
-                    hist.reset_index(inplace=True)
-            except Exception as e:
-                print(f"Error fetching data for prediction: {e}")
+        hist, _, _, _, is_crypto = get_market_history(symbol, interval=interval)
 
         if hist is None or hist.empty:
             return jsonify({"error": f"Insufficient historical data to generate predictions for '{symbol}'"}), 404
 
-        hist = process_dates(hist, interval=interval)
         hist = calculate_indicators(hist, drop_warmup=False)
 
         # Fetch sentiment for feature-weighted calibration
@@ -527,8 +552,10 @@ def predict_stock(symbol):
             })
             prev_p = pred_price
 
-        # Authentic Walk-Forward Backtest (No Data Leakage, No Fabricated 72.5%)
-        backtest_metrics = calculate_backtest_metrics(hist, model_type=model_type)
+        # Authentic Walk-Forward Backtest (Cached, Zero Data Leakage)
+        backtest_metrics = calculate_backtest_metrics(
+            hist, model_type=model_type, symbol=symbol, interval=interval
+        )
 
         last_close_val = float(hist['Close'].iloc[-1])
         final_predicted_p = float(predictions[-1]["price"]) if predictions else last_close_val
@@ -543,10 +570,17 @@ def predict_stock(symbol):
         atr_val = float(hist['ATR'].iloc[-1]) if 'ATR' in hist.columns and not pd.isna(hist['ATR'].iloc[-1]) else last_close_val * 0.01
         risk_levels = calculate_risk_levels(last_close_val, atr_val, df=hist, direction=forecast_dir)
 
+        model_label = "Linear Momentum Regression"
+        agreement_pct = None
+        if model_type != 'linear':
+            model_label = model_ens.get('model_type', "Quant Hybrid Ensemble")
+            agreement_pct = model_ens.get('last_agreement_pct')
+
         return jsonify({
             "symbol": symbol,
-            "model": "Quant Hybrid Ensemble (MLP + RF + Ridge)" if model_type == 'lstm' else "Linear Momentum Regression",
+            "model": model_label,
             "model_type": model_type,
+            "model_agreement_pct": agreement_pct,
             "predictions": predictions,
             "backtest_metrics": backtest_metrics,
             "risk_levels": risk_levels,
@@ -554,9 +588,9 @@ def predict_stock(symbol):
             "sentiment": sentiment_data
         })
 
-    except Exception as e:
-        print(f"Error in /api/predict: {e}")
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        logger.exception("Error in /api/predict")
+        return jsonify({"error": "Prediction failed due to an internal error."}), 500
 
 
 # =====================================================================
@@ -564,68 +598,44 @@ def predict_stock(symbol):
 # =====================================================================
 
 @app.route('/api/predict/gru', methods=['GET'])
+@rate_limit(max_requests=10, window_seconds=60, bucket='gru')
 def predict_gru():
     """
-    Train and run the real GRU deep learning model for a symbol.
-    Returns 7-day GRU forecast alongside model validation accuracy.
-    Uses multi-source data pipeline (Binance -> CoinGecko -> Yahoo Finance).
+    Train and run the direct multi-horizon GRU deep learning model for a symbol.
+    Uses the shared cached multi-source data pipeline (Binance -> CoinGecko -> Yahoo Finance).
     """
     from services.prediction import train_gru_model, predict_future_gru
 
-    symbol = request.args.get('symbol', 'AAPL').upper()
-    interval = request.args.get('interval', '1d')
-    if interval not in ('1m', '5m', '15m', '1h', '1d'):
-        interval = '1d'
+    try:
+        symbol = validate_symbol(request.args.get('symbol', 'AAPL'))
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    interval = validate_interval(request.args.get('interval', '1d'))
 
     try:
-        is_crypto = is_crypto_symbol(symbol)
-        period = YF_PERIODS.get(interval, '3y')
-        df = None
-
-        if symbol in ('XAUUSD', 'GOLD', 'GC=F'):
-            df, _, _ = fetch_gold_market_data(interval=interval, period=period)
-        elif is_crypto:
-            df = get_binance_klines(symbol, interval=interval, limit=500)
-            if df is None or df.empty:
-                df = fetch_crypto_historical_data(symbol, days=365)
-            if df is None or df.empty:
-                clean_sym = symbol.replace('-USD', '').replace('USDT', '')
-                try:
-                    stock = yf.Ticker(f"{clean_sym}-USD")
-                    df = stock.history(period=period, interval=interval)
-                    if not df.empty:
-                        df.reset_index(inplace=True)
-                except Exception:
-                    pass
-        else:
-            stock = yf.Ticker(symbol)
-            try:
-                df = stock.history(period=period, interval=interval)
-                if not df.empty:
-                    df.reset_index(inplace=True)
-            except Exception as e:
-                print(f"Error fetching data for GRU: {e}")
+        df, _, _, _, is_crypto = get_market_history(symbol, interval=interval)
 
         if df is None or df.empty:
             return jsonify({"error": f"Insufficient historical data for '{symbol}'"}), 404
 
-        df = process_dates(df, interval=interval)
-
         if len(df) < 30:
             return jsonify({"error": f"Insufficient data for GRU (received {len(df)} bars, need 30+)"}), 400
+
+        sentiment_data = get_news_sentiment(symbol, is_crypto=is_crypto)
+        sentiment_score = float(sentiment_data.get("score", 0.0))
 
         gru_dict = train_gru_model(df, symbol=symbol, interval=interval)
 
         if gru_dict.get('is_fallback'):
             return jsonify({"error": "GRU training fallback triggered (PyTorch unavailable or data too short)"}), 400
 
-        preds = predict_future_gru(gru_dict, days=7)
+        preds = predict_future_gru(gru_dict, days=7, sentiment_score=sentiment_score)
         last_close = float(df['Close'].iloc[-1])
-        last_date = str(df['Date'].iloc[-1]) if 'Date' in df.columns else 'N/A'
 
         return jsonify({
             "symbol": symbol,
-            "model": "GRU (Gated Recurrent Unit — PyTorch)",
+            "model": "GRU (Direct Multi-Horizon — PyTorch)",
             "val_directional_accuracy_pct": gru_dict.get('val_dir_accuracy', 'N/A'),
             "seq_len": gru_dict.get('seq_len', 30),
             "last_close": round(last_close, 4),
@@ -633,12 +643,109 @@ def predict_gru():
                 {"day": i + 1, "price": p, "change_pct": round((p / last_close - 1) * 100, 2)}
                 for i, p in enumerate(preds)
             ],
-            "note": "GRU model trained on 30-bar rolling windows; val accuracy measured on out-of-sample data."
+            "note": "Direct 7-step GRU trained on chronological split with zero scaler leakage."
         })
 
-    except Exception as e:
-        print(f"Error in /api/predict/gru: {e}")
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        logger.exception("Error in /api/predict/gru")
+        return jsonify({"error": "GRU prediction failed due to an internal error."}), 500
+
+
+# =====================================================================
+# Model Comparison Endpoint (Walk-Forward Benchmark)
+# =====================================================================
+
+@app.route('/api/compare/<symbol>', methods=['GET'])
+@rate_limit(max_requests=10, window_seconds=60, bucket='compare')
+def compare_models(symbol):
+    """
+    Compare Linear Momentum, Quant Hybrid Ensemble, and GRU side-by-side
+    using authentic walk-forward metrics on the shared cached history.
+    """
+    from services.prediction import train_gru_model, predict_future_gru, TORCH_AVAILABLE
+
+    try:
+        symbol = validate_symbol(symbol)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    interval = validate_interval(request.args.get('interval', '1d'))
+
+    try:
+        hist, _, _, data_source, is_crypto = get_market_history(symbol, interval=interval)
+        if hist is None or hist.empty:
+            return jsonify({"error": f"No historical data found for '{symbol}'"}), 404
+
+        hist_ind = calculate_indicators(hist, drop_warmup=False)
+        last_close = float(hist_ind['Close'].iloc[-1])
+        sentiment_data = get_news_sentiment(symbol, is_crypto=is_crypto)
+        sentiment_score = float(sentiment_data.get("score", 0.0))
+
+        results = []
+
+        # 1. Linear Momentum
+        lin_model = train_linear_regression(hist_ind)
+        lin_preds = predict_future_linear(lin_model, hist_ind['Date'].iloc[-1], days=7, interval=interval)
+        lin_bt = calculate_backtest_metrics(hist_ind, model_type='linear', symbol=symbol, interval=interval)
+        lin_d7 = float(lin_preds[-1]['price'])
+        results.append({
+            "model": "Linear Momentum",
+            "day7_price": round(lin_d7, 4),
+            "day7_change_pct": round(((lin_d7 / last_close) - 1) * 100, 2),
+            "hit_rate_pct": lin_bt.get("hit_rate_pct"),
+            "rmse": lin_bt.get("rmse"),
+            "mape": lin_bt.get("mape"),
+            "sharpe_ratio": lin_bt.get("sharpe_ratio"),
+            "max_drawdown_pct": lin_bt.get("max_drawdown_pct"),
+            "edge_over_baseline": lin_bt.get("edge_over_baseline")
+        })
+
+        # 2. Hybrid Ensemble (MLP + RF + Ridge + XGBoost + LightGBM/HistGBDT)
+        ens_model, _ = train_hybrid_ensemble(hist_ind, symbol=symbol, interval=interval)
+        ens_preds = predict_future_lstm(ens_model, None, hist_ind, days=7, sentiment_score=sentiment_score)
+        ens_bt = calculate_backtest_metrics(hist_ind, model_type='lstm', symbol=symbol, interval=interval)
+        ens_d7 = float(ens_preds[-1])
+        results.append({
+            "model": ens_model.get("model_type", "Quant Hybrid Ensemble"),
+            "day7_price": round(ens_d7, 4),
+            "day7_change_pct": round(((ens_d7 / last_close) - 1) * 100, 2),
+            "hit_rate_pct": ens_bt.get("hit_rate_pct"),
+            "rmse": ens_bt.get("rmse"),
+            "mape": ens_bt.get("mape"),
+            "sharpe_ratio": ens_bt.get("sharpe_ratio"),
+            "max_drawdown_pct": ens_bt.get("max_drawdown_pct"),
+            "edge_over_baseline": ens_bt.get("edge_over_baseline"),
+            "agreement_pct": ens_model.get("last_agreement_pct")
+        })
+
+        # 3. GRU Deep Learning (if PyTorch available and sufficient bars)
+        if TORCH_AVAILABLE and len(hist_ind) >= 30:
+            gru_dict = train_gru_model(hist_ind, symbol=symbol, interval=interval)
+            if gru_dict and not gru_dict.get("is_fallback"):
+                gru_preds = predict_future_gru(gru_dict, days=7, sentiment_score=sentiment_score)
+                gru_d7 = float(gru_preds[-1])
+                results.append({
+                    "model": "GRU Deep Learning (PyTorch)",
+                    "day7_price": round(gru_d7, 4),
+                    "day7_change_pct": round(((gru_d7 / last_close) - 1) * 100, 2),
+                    "hit_rate_pct": gru_dict.get("val_dir_accuracy"),
+                    "rmse": None,
+                    "mape": None,
+                    "sharpe_ratio": None,
+                    "max_drawdown_pct": None,
+                    "edge_over_baseline": round(float(gru_dict.get("val_dir_accuracy", 50.0)) - 50.0, 1)
+                })
+
+        return jsonify({
+            "symbol": symbol,
+            "interval": interval,
+            "data_source": data_source,
+            "last_close": round(last_close, 4),
+            "models": results
+        })
+    except Exception:
+        logger.exception("Error in /api/compare")
+        return jsonify({"error": "Model comparison failed due to an internal error."}), 500
 
 
 # =====================================================================
@@ -652,21 +759,20 @@ def stream_price(symbol):
     """
     Server-Sent Events (SSE) endpoint for real-time price streaming.
     Crypto: pulls from Binance WebSocket (sub-100ms updates).
-    Stocks: falls back to 10s yfinance polling.
-
-    Usage in frontend:
-        const es = new EventSource('/api/stream/BTC');
-        es.onmessage = (e) => { const data = JSON.parse(e.data); ... };
+    Stocks: uses shared market_data_cache (10s TTL) so multiple clients share one yfinance poll.
     """
     import json as _json
-    sym = symbol.upper()
+    try:
+        sym = validate_symbol(symbol)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
 
     # Start Binance WebSocket stream if crypto
     if is_crypto_symbol(sym):
         try:
             start_stream(sym)
         except Exception as e:
-            print(f"[SSE] Stream start error: {e}")
+            logger.warning(f"[SSE] Stream start error: {e}")
 
     def generate():
         last_sent = 0
@@ -688,22 +794,31 @@ def stream_price(symbol):
                 yield f"data: {payload}\n\n"
                 last_sent = now
             elif (now - last_sent) >= 10.0:
-                # Fallback: yfinance for stocks or if WS is down
-                try:
-                    ticker = yf.Ticker(sym)
-                    info = ticker.fast_info
-                    price = float(getattr(info, 'last_price', 0) or 0)
-                    if price > 0:
-                        payload = _json.dumps({
-                            "symbol": sym,
-                            "price": price,
-                            "source": "yfinance_poll",
-                            "ts": now
-                        })
-                        yield f"data: {payload}\n\n"
-                        last_sent = now
-                except Exception:
-                    pass
+                # Shared cache first so concurrent SSE tabs don't spam yfinance
+                cache_key = f"price_{sym}"
+                price = market_data_cache.get(cache_key)
+                source = "shared_cache"
+                if price is None:
+                    try:
+                        ticker = yf.Ticker(sym)
+                        info = ticker.fast_info
+                        p = float(getattr(info, 'last_price', 0) or 0)
+                        if p > 0:
+                            price = p
+                            market_data_cache.set(cache_key, price, ttl=10)
+                            source = "yfinance_poll"
+                    except Exception:
+                        price = None
+
+                if price and price > 0:
+                    payload = _json.dumps({
+                        "symbol": sym,
+                        "price": price,
+                        "source": source,
+                        "ts": now
+                    })
+                    yield f"data: {payload}\n\n"
+                    last_sent = now
 
             _time.sleep(0.5)
 
@@ -716,6 +831,85 @@ def stream_price(symbol):
             'Connection': 'keep-alive'
         }
     )
+
+
+@app.route('/api/chat', methods=['POST'])
+@rate_limit(max_requests=30, window_seconds=60, bucket='chat')
+def market_chatbot():
+    """
+    Conversational Market & Trading AI Assistant (ChatGPT/Gemini style).
+    Supports multi-turn history, user feedback, trading education, and live market data.
+    """
+    try:
+        body = request.get_json(silent=True) or {}
+        message = str(body.get('message', '')).strip()
+        if not message:
+            return jsonify({"error": "Please enter a question."}), 400
+        if len(message) > 500:
+            return jsonify({"error": "Message too long (max 500 characters)."}), 400
+
+        history = body.get('history', [])
+        if not isinstance(history, list):
+            history = []
+
+        raw_default = body.get('symbol', 'AAPL')
+        try:
+            default_sym = validate_symbol(raw_default)
+        except ValueError:
+            default_sym = 'AAPL'
+
+        interval = validate_interval(body.get('interval', '1d'))
+        target_sym = extract_symbol_from_query(message, default_sym)
+        try:
+            target_sym = validate_symbol(target_sym)
+        except ValueError:
+            target_sym = default_sym
+
+        hist, current_data, crypto_info, data_source, is_crypto = get_market_history(target_sym, interval=interval)
+        if hist is None or hist.empty:
+            return jsonify({
+                "reply": f"I couldn't find live market data for **{target_sym}**. Try a valid stock ticker (e.g. AAPL, NVDA, TSLA) or crypto symbol (e.g. BTC, ETH, SOL).",
+                "symbol": target_sym
+            }), 200
+
+        hist_ind = calculate_indicators(hist, drop_warmup=False)
+        latest = hist_ind.iloc[-1]
+        prev = hist_ind.iloc[-2] if len(hist_ind) > 1 else latest
+
+        live_price = float(current_data['price']) if current_data and 'price' in current_data else float(latest['Close'])
+        prev_close = float(prev['Close'])
+        chg_pct = ((live_price - prev_close) / prev_close) * 100.0 if prev_close else 0.0
+
+        sentiment_data = get_news_sentiment(target_sym, is_crypto=is_crypto)
+        signals = calculate_trading_signals(hist_ind, interval=interval, sentiment_data=sentiment_data)
+        fib = calculate_fibonacci_levels(hist_ind)
+        market_status = get_market_status(target_sym, is_crypto=is_crypto)
+
+        ctx = {
+            "asset_name": crypto_info.get('name', target_sym),
+            "live_price": live_price,
+            "chg_pct": chg_pct,
+            "data_source": data_source or "Market Feed",
+            "market_status": market_status,
+            "rsi": float(latest.get('RSI', 50.0)),
+            "ema9": float(latest.get('EMA_9', live_price)),
+            "ema21": float(latest.get('EMA_21', live_price)),
+            "atr": float(latest.get('ATR', live_price * 0.015)),
+            "sig_label": signals.get('signal', 'NEUTRAL') if signals else 'NEUTRAL',
+            "sig_conf": signals.get('confidence', 'Moderate') if signals else 'Moderate',
+            "risk": signals.get('risk_levels', {}) if signals else {},
+            "fib": fib,
+            "sentiment_label": sentiment_data.get('label', 'Neutral'),
+            "sentiment_score": float(sentiment_data.get('score', 0.0)),
+            "sentiment_dir": sentiment_data.get('impact_direction', 'Neutral'),
+        }
+
+        reply = generate_conversational_reply(message, history, target_sym, ctx)
+        return jsonify({"reply": reply, "symbol": target_sym})
+
+    except Exception:
+        logger.exception("Error in /api/chat")
+        return jsonify({"error": "Chatbot failed due to an internal error."}), 500
 
 
 # =====================================================================

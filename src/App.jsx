@@ -1,8 +1,11 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, lazy, Suspense } from 'react'
 import axios from 'axios'
-import StockChart from './components/StockChart'
-import TradingViewWidget from './components/TradingViewWidget'
-import { Search, Activity, TrendingUp, DollarSign, BarChart2, Star, ShieldAlert, Target, Award, Plus, Trash2, Cpu } from 'lucide-react'
+import { Search, Activity, TrendingUp, DollarSign, BarChart2, Star, ShieldAlert, Target, Award, Plus, Trash2, Cpu, GitCompare, Wallet } from 'lucide-react'
+import MarketChatbot from './components/MarketChatbot'
+import PaperTrading from './components/PaperTrading'
+
+const StockChart = lazy(() => import('./components/StockChart'))
+const TradingViewWidget = lazy(() => import('./components/TradingViewWidget'))
 
 const DEFAULT_WATCHLIST = ['BTC', 'ETH', 'SOL', 'AAPL', 'TSLA', 'NVDA', 'XAUUSD']
 
@@ -21,10 +24,15 @@ function App() {
   const [selectedInterval, setSelectedInterval] = useState('1d')
   const [gruResult, setGruResult] = useState(null)
   const [loadingGru, setLoadingGru] = useState(false)
+  const [compareResult, setCompareResult] = useState(null)
+  const [loadingCompare, setLoadingCompare] = useState(false)
+  const [modelAgreementPct, setModelAgreementPct] = useState(null)
   const [manualDirection, setManualDirection] = useState('auto') // 'auto' | 'BUY' | 'SELL'
+  const [activeTab, setActiveTab] = useState('overview') // 'overview' | 'signals' | 'compare' | 'paper'
 
-  // Request cancellation ref
+  // Request cancellation refs
   const abortControllerRef = useRef(null)
+  const predAbortRef = useRef(null)
 
   // Watchlist state backed by LocalStorage
   const [watchlist, setWatchlist] = useState(() => {
@@ -70,6 +78,12 @@ function App() {
     setPredictions(null)
     setBacktestMetrics(null)
     setPredictionRiskLevels(null)
+    setGruResult(null)
+    setCompareResult(null)
+    setModelAgreementPct(null)
+    if (predAbortRef.current) {
+      predAbortRef.current.abort()
+    }
     try {
       const res = await axios.get(`/api/stock/${sym}?interval=${intervalVal}`, {
         signal: controller.signal
@@ -110,13 +124,21 @@ function App() {
 
   const fetchPrediction = async (modelType) => {
     if (!data) return
+    if (predAbortRef.current) predAbortRef.current.abort()
+    const controller = new AbortController()
+    predAbortRef.current = controller
+
     setLoadingPred(true)
     try {
-      const res = await axios.get(`/api/predict/${symbol}?model=${modelType}&interval=${selectedInterval}`)
+      const res = await axios.get(`/api/predict/${symbol}?model=${modelType}&interval=${selectedInterval}`, {
+        signal: controller.signal
+      })
       setPredictions(res.data.predictions)
       setBacktestMetrics(res.data.backtest_metrics)
       setPredictionRiskLevels(res.data.risk_levels)
+      setModelAgreementPct(res.data.model_agreement_pct ?? null)
     } catch (err) {
+      if (axios.isCancel(err) || err.name === 'CanceledError') return
       console.error(err)
       alert("Prediction failed: " + (err.response?.data?.error || "Check backend connection"))
     } finally {
@@ -126,16 +148,45 @@ function App() {
 
   const fetchGruPrediction = async () => {
     if (!data) return
+    if (predAbortRef.current) predAbortRef.current.abort()
+    const controller = new AbortController()
+    predAbortRef.current = controller
+
     setLoadingGru(true)
     setGruResult(null)
     try {
-      const res = await axios.get(`/api/predict/gru?symbol=${symbol}&interval=${selectedInterval}`)
+      const res = await axios.get(`/api/predict/gru?symbol=${symbol}&interval=${selectedInterval}`, {
+        signal: controller.signal
+      })
       setGruResult(res.data)
     } catch (err) {
+      if (axios.isCancel(err) || err.name === 'CanceledError') return
       console.error(err)
       alert("GRU prediction failed: " + (err.response?.data?.error || "Check backend / PyTorch installed"))
     } finally {
       setLoadingGru(false)
+    }
+  }
+
+  const fetchModelComparison = async () => {
+    if (!data) return
+    if (predAbortRef.current) predAbortRef.current.abort()
+    const controller = new AbortController()
+    predAbortRef.current = controller
+
+    setLoadingCompare(true)
+    setCompareResult(null)
+    try {
+      const res = await axios.get(`/api/compare/${symbol}?interval=${selectedInterval}`, {
+        signal: controller.signal
+      })
+      setCompareResult(res.data)
+    } catch (err) {
+      if (axios.isCancel(err) || err.name === 'CanceledError') return
+      console.error(err)
+      alert("Model comparison failed: " + (err.response?.data?.error || "Check backend connection"))
+    } finally {
+      setLoadingCompare(false)
     }
   }
 
@@ -228,8 +279,11 @@ function App() {
 
   return (
     <div className="container">
+      {/* Upper-Rightmost Market AI Chatbot */}
+      <MarketChatbot symbol={symbol} interval={selectedInterval} />
+
       {/* Top Navbar */}
-      <div className="header" style={{ marginBottom: '1.5rem', flexWrap: 'wrap', gap: '1rem' }}>
+      <div className="header" style={{ marginBottom: '1.5rem', flexWrap: 'wrap', gap: '1rem', paddingRight: '9.5rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
           <div style={{ background: 'var(--accent)', padding: '0.5rem', borderRadius: '8px', display: 'flex' }}>
             <Activity color="white" size={24} />
@@ -350,7 +404,38 @@ function App() {
         </div>
       ) : data ? (
         <>
-          {/* Key Metric Header Cards */}
+          {/* Section Navigation Tabs */}
+          <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1.25rem', flexWrap: 'wrap', borderBottom: '1px solid var(--border)', paddingBottom: '0.75rem' }}>
+            {[
+              { id: 'overview', label: 'Overview & Forecast', icon: <Activity size={15} /> },
+              { id: 'signals', label: 'AI Signals & Risk', icon: <ShieldAlert size={15} /> },
+              { id: 'compare', label: 'Model Compare', icon: <GitCompare size={15} /> },
+              { id: 'paper', label: 'Paper Trading', icon: <Wallet size={15} /> }
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.45rem',
+                  padding: '0.5rem 0.95rem',
+                  borderRadius: '8px',
+                  border: activeTab === tab.id ? 'none' : '1px solid var(--border)',
+                  background: activeTab === tab.id ? 'var(--accent)' : 'var(--bg-card)',
+                  color: activeTab === tab.id ? '#fff' : 'var(--text-secondary)',
+                  fontWeight: activeTab === tab.id ? '700' : '500',
+                  fontSize: '0.84rem',
+                  cursor: 'pointer'
+                }}
+              >
+                {tab.icon}
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Key Metric Header Cards (Always Visible) */}
           <div className="grid">
             {/* Live Price Card */}
             <div className="card">
@@ -373,9 +458,21 @@ function App() {
                   <Star size={20} color="#f59e0b" fill={watchlist.includes(symbol) ? '#f59e0b' : 'transparent'} />
                 </button>
               </div>
-              <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', color: liveChange >= 0 ? 'var(--success)' : 'var(--danger)' }}>
+              <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.85rem', color: liveChange >= 0 ? 'var(--success)' : 'var(--danger)' }}>
                 {liveChange >= 0 ? '▲' : '▼'} ${Math.abs(liveChange).toFixed(2)} ({liveChangePercent.toFixed(2)}%)
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>• Source: {data.data_source}</span>
+                {data.market_status && (
+                  <span style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 'bold',
+                    padding: '0.1rem 0.45rem',
+                    borderRadius: '4px',
+                    background: data.market_status.is_open ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                    color: data.market_status.is_open ? '#10b981' : '#ef4444'
+                  }}>
+                    {data.market_status.status} ({data.market_status.session})
+                  </span>
+                )}
               </div>
             </div>
 
@@ -429,9 +526,47 @@ function App() {
                 </div>
               </div>
             )}
+          </div>
+
+          {/* TAB 2: AI Signals & Risk */}
+          {activeTab === 'signals' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', marginTop: '1.25rem' }}>
+              {data.signals?.analysis && (
+                <div className="card" style={{ overflowX: 'auto' }}>
+                  <h3 style={{ margin: '0 0 0.85rem 0', fontSize: '1.05rem' }}>
+                    Technical & Sentiment Indicator Breakdown — {data.symbol}
+                  </h3>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem', textAlign: 'left' }}>
+                    <thead>
+                      <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-secondary)' }}>
+                        <th style={{ padding: '0.5rem' }}>Indicator</th>
+                        <th style={{ padding: '0.5rem' }}>Value</th>
+                        <th style={{ padding: '0.5rem' }}>Signal</th>
+                        <th style={{ padding: '0.5rem' }}>Condition</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.signals.analysis.map((row, idx) => (
+                        <tr key={idx} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                          <td style={{ padding: '0.5rem', fontWeight: '600' }}>{row.name}</td>
+                          <td style={{ padding: '0.5rem' }}>{row.value}</td>
+                          <td style={{
+                            padding: '0.5rem',
+                            fontWeight: 'bold',
+                            color: row.signal.includes('BUY') ? 'var(--success)' : (row.signal.includes('SELL') ? 'var(--danger)' : 'var(--text-secondary)')
+                          }}>
+                            {row.signal}
+                          </td>
+                          <td style={{ padding: '0.5rem', color: 'var(--text-secondary)' }}>{row.condition}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
             {/* Position Sizing & Risk Management Calculator */}
-            <div className="card" style={{ gridColumn: '1 / -1', background: 'linear-gradient(135deg, rgba(30, 41, 59, 0.7), rgba(15, 23, 42, 0.7))', border: '1px solid rgba(59, 130, 246, 0.2)' }}>
+            <div className="card" style={{ background: 'linear-gradient(135deg, rgba(30, 41, 59, 0.7), rgba(15, 23, 42, 0.7))', border: '1px solid rgba(59, 130, 246, 0.2)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
                   <ShieldAlert size={20} color="#3b82f6" />
@@ -579,8 +714,12 @@ function App() {
                 </div>
               )}
             </div>
-          </div>
+            </div>
+          )}
 
+          {/* TAB 1: Overview & Forecast */}
+          {activeTab === 'overview' && (
+            <>
           {/* Chart View Switcher */}
           <div style={{ display: 'flex', gap: '1rem', marginTop: '1.5rem' }}>
             <button
@@ -601,17 +740,19 @@ function App() {
             </button>
           </div>
 
-          {viewMode === 'analytics' ? (
-            <StockChart
-              data={data.data}
-              predictions={predictions}
-              symbol={data.symbol}
-              company={data.company}
-              riskLevels={activeRiskLevels}
-            />
-          ) : (
-            <TradingViewWidget symbol={data.symbol} />
-          )}
+          <Suspense fallback={<div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>Loading chart engine...</div>}>
+            {viewMode === 'analytics' ? (
+              <StockChart
+                data={data.data}
+                predictions={predictions}
+                symbol={data.symbol}
+                company={data.company}
+                riskLevels={activeRiskLevels}
+              />
+            ) : (
+              <TradingViewWidget symbol={data.symbol} />
+            )}
+          </Suspense>
 
           {/* AI Forecast & Backtest Validation Section */}
           <div className="card" style={{ marginTop: '2rem' }}>
@@ -634,17 +775,65 @@ function App() {
                   {loadingPred ? 'Thinking...' : 'Linear Momentum Model'}
                 </button>
                 <button className="btn" disabled={loadingPred} style={{ background: '#8b5cf6' }} onClick={() => fetchPrediction('lstm')}>
-                  {loadingPred ? 'Computing Ensemble...' : '⚡ Hybrid Ensemble (MLP+RF+Ridge+XGBoost)'}
+                  {loadingPred ? 'Computing Ensemble...' : '⚡ Hybrid Ensemble (MLP+RF+Ridge+XGB+LightGBM)'}
                 </button>
                 <button className="btn" disabled={loadingGru} style={{ background: '#0ea5e9' }} onClick={fetchGruPrediction}>
                   <Cpu size={15} style={{ marginRight: '0.4rem', verticalAlign: 'text-bottom' }} />
                   {loadingGru ? 'Training GRU...' : 'GRU Deep Learning (PyTorch)'}
+                </button>
+                <button className="btn" disabled={loadingCompare} style={{ background: '#10b981' }} onClick={fetchModelComparison}>
+                  <GitCompare size={15} style={{ marginRight: '0.4rem', verticalAlign: 'text-bottom' }} />
+                  {loadingCompare ? 'Benchmarking...' : 'Compare All Models'}
                 </button>
               </div>
             </div>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', margin: 0 }}>
               Generates a 7-day direct path return forecast with 95% dynamic EWMA volatility confidence corridors, validated via leak-free walk-forward testing.
             </p>
+
+            {/* Model Comparison Table */}
+            {compareResult && compareResult.models && (
+              <div style={{ marginTop: '1rem', padding: '1rem', background: 'rgba(16,185,129,0.06)', borderRadius: '8px', border: '1px solid rgba(16,185,129,0.25)', overflowX: 'auto' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <strong style={{ color: '#10b981' }}>📊 Walk-Forward Model Benchmark ({compareResult.symbol} • {compareResult.interval.toUpperCase()})</strong>
+                  <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                    Last Close: ${compareResult.last_close?.toFixed(2)} • Source: {compareResult.data_source}
+                  </span>
+                </div>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem', textAlign: 'left' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-secondary)' }}>
+                      <th style={{ padding: '0.5rem' }}>Model</th>
+                      <th style={{ padding: '0.5rem' }}>Day-7 Target</th>
+                      <th style={{ padding: '0.5rem' }}>7d Change</th>
+                      <th style={{ padding: '0.5rem' }}>Hit Rate</th>
+                      <th style={{ padding: '0.5rem' }}>RMSE</th>
+                      <th style={{ padding: '0.5rem' }}>MAPE</th>
+                      <th style={{ padding: '0.5rem' }}>Sharpe</th>
+                      <th style={{ padding: '0.5rem' }}>Max DD</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {compareResult.models.map((m, i) => (
+                      <tr key={i} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                        <td style={{ padding: '0.5rem', fontWeight: '600' }}>{m.model}</td>
+                        <td style={{ padding: '0.5rem' }}>${m.day7_price?.toFixed(2)}</td>
+                        <td style={{ padding: '0.5rem', color: m.day7_change_pct >= 0 ? '#10b981' : '#ef4444' }}>
+                          {m.day7_change_pct >= 0 ? '+' : ''}{m.day7_change_pct?.toFixed(2)}%
+                        </td>
+                        <td style={{ padding: '0.5rem', fontWeight: 'bold', color: (m.hit_rate_pct ?? 0) >= 52 ? '#10b981' : 'var(--text-primary)' }}>
+                          {m.hit_rate_pct != null ? `${m.hit_rate_pct}%` : '—'}
+                        </td>
+                        <td style={{ padding: '0.5rem' }}>{m.rmse != null ? m.rmse : '—'}</td>
+                        <td style={{ padding: '0.5rem' }}>{m.mape != null ? `${m.mape}%` : '—'}</td>
+                        <td style={{ padding: '0.5rem' }}>{m.sharpe_ratio != null ? m.sharpe_ratio : '—'}</td>
+                        <td style={{ padding: '0.5rem' }}>{m.max_drawdown_pct != null ? `${m.max_drawdown_pct}%` : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             {/* GRU Result Panel */}
             {gruResult && (
@@ -681,8 +870,14 @@ function App() {
                 {backtestMetrics && !backtestMetrics.insufficient_data && (
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
                     <span>Model Hit Rate: <strong style={{ color: 'var(--success)' }}>{backtestMetrics.hit_rate_pct}%</strong></span>
+                    {modelAgreementPct != null && (
+                      <span>Ensemble Agreement: <strong style={{ color: '#a78bfa' }}>{modelAgreementPct}%</strong></span>
+                    )}
                     <span>RMSE: <strong style={{ color: '#60a5fa' }}>{backtestMetrics.rmse}</strong></span>
                     <span>MAPE: <strong style={{ color: '#f59e0b' }}>{backtestMetrics.mape}%</strong></span>
+                    {backtestMetrics.sharpe_ratio != null && (
+                      <span>Sharpe: <strong style={{ color: '#10b981' }}>{backtestMetrics.sharpe_ratio}</strong></span>
+                    )}
                   </div>
                 )}
               </div>
@@ -742,25 +937,91 @@ function App() {
             </div>
           )}
 
-          {/* Academic Evaluation & Methodology Card */}
+          {/* Quantitative Evaluation & Methodology Card */}
           <div className="card" style={{ marginTop: '1.5rem', background: 'rgba(15, 23, 42, 0.6)', border: '1px solid rgba(59, 130, 246, 0.2)' }}>
             <h4 style={{ margin: '0 0 0.5rem 0', fontSize: '0.95rem', color: 'var(--accent)' }}>
-              🔬 FYP-2 Evaluation & Validation Methodology
+              🔬 Quantitative Evaluation & Validation Methodology
             </h4>
             <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}>
               Evaluation metrics utilize <strong>TimeSeriesSplit walk-forward validation</strong> with expanding historical windows. Model performance is strictly benchmarked out-of-sample against naive persistence (Random Walk: Tomorrow = Today) and majority class drift baselines to eliminate data leakage and survivorship bias.
             </div>
           </div>
+            </>
+          )}
+
+          {/* TAB 3: Model Compare */}
+          {activeTab === 'compare' && (
+            <div style={{ marginTop: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+              <div className="card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.05rem' }}>Model Performance Benchmark — {data.symbol}</h3>
+                    <p style={{ margin: '0.25rem 0 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                      Compares Linear Momentum, 5-Model Hybrid Ensemble, and GRU Deep Learning on out-of-sample walk-forward windows.
+                    </p>
+                  </div>
+                  <button className="btn" disabled={loadingCompare} style={{ background: '#10b981' }} onClick={fetchModelComparison}>
+                    <GitCompare size={15} style={{ marginRight: '0.4rem', verticalAlign: 'text-bottom' }} />
+                    {loadingCompare ? 'Benchmarking...' : 'Run Model Comparison'}
+                  </button>
+                </div>
+
+                {compareResult && compareResult.models && (
+                  <div style={{ marginTop: '1rem', overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem', textAlign: 'left' }}>
+                      <thead>
+                        <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-secondary)' }}>
+                          <th style={{ padding: '0.5rem' }}>Model</th>
+                          <th style={{ padding: '0.5rem' }}>Day-7 Target</th>
+                          <th style={{ padding: '0.5rem' }}>7d Change</th>
+                          <th style={{ padding: '0.5rem' }}>Hit Rate</th>
+                          <th style={{ padding: '0.5rem' }}>RMSE</th>
+                          <th style={{ padding: '0.5rem' }}>MAPE</th>
+                          <th style={{ padding: '0.5rem' }}>Sharpe</th>
+                          <th style={{ padding: '0.5rem' }}>Max DD</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {compareResult.models.map((m, i) => (
+                          <tr key={i} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                            <td style={{ padding: '0.5rem', fontWeight: '600' }}>{m.model}</td>
+                            <td style={{ padding: '0.5rem' }}>${m.day7_price?.toFixed(2)}</td>
+                            <td style={{ padding: '0.5rem', color: m.day7_change_pct >= 0 ? '#10b981' : '#ef4444' }}>
+                              {m.day7_change_pct >= 0 ? '+' : ''}{m.day7_change_pct?.toFixed(2)}%
+                            </td>
+                            <td style={{ padding: '0.5rem', fontWeight: 'bold', color: (m.hit_rate_pct ?? 0) >= 52 ? '#10b981' : 'var(--text-primary)' }}>
+                              {m.hit_rate_pct != null ? `${m.hit_rate_pct}%` : '—'}
+                            </td>
+                            <td style={{ padding: '0.5rem' }}>{m.rmse != null ? m.rmse : '—'}</td>
+                            <td style={{ padding: '0.5rem' }}>{m.mape != null ? `${m.mape}%` : '—'}</td>
+                            <td style={{ padding: '0.5rem' }}>{m.sharpe_ratio != null ? m.sharpe_ratio : '—'}</td>
+                            <td style={{ padding: '0.5rem' }}>{m.max_drawdown_pct != null ? `${m.max_drawdown_pct}%` : '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: Paper Trading */}
+          {activeTab === 'paper' && (
+            <div style={{ marginTop: '1.25rem' }}>
+              <PaperTrading symbol={data.symbol} livePrice={livePrice} riskLevels={activeRiskLevels} marketStatus={data.market_status} />
+            </div>
+          )}
         </>
       ) : null}
 
-      {/* Academic Disclaimer Footer */}
+      {/* Platform Disclaimer Footer */}
       <footer style={{ marginTop: '3rem', textAlign: 'center', padding: '1.5rem', color: 'var(--text-secondary)', fontSize: '0.78rem', borderTop: '1px solid var(--border)' }}>
         <p style={{ margin: 0 }}>
-          🎓 <strong>FYP-2 Academic Research Prototype:</strong> Future-Stock-Market Predictive Analytics Platform.
+          📈 <strong>Future Stock Market:</strong> Quant-AI Crypto &amp; Equities Predictive Analytics Platform.
         </p>
         <p style={{ margin: '0.3rem 0 0 0', opacity: 0.7 }}>
-          Market forecasting models, risk parameters, and algorithmic indicators are developed strictly for academic evaluation and research demonstration. Not financial advice.
+          Market forecasting models, risk parameters, and paper trading simulations are provided for informational and research purposes only. Not financial advice.
         </p>
       </footer>
     </div>
