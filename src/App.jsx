@@ -84,6 +84,23 @@ function App() {
     }
   }, [watchlist])
 
+  // Validate stored auth token on startup so stale/expired tokens don't show a false signed-in state
+  useEffect(() => {
+    if (!authToken) return
+    axios.get('/api/auth/me', { headers: { Authorization: `Bearer ${authToken}` } })
+      .then((res) => {
+        if (!res.data?.authenticated) {
+          handleAuthChange(null, null)
+        } else if (res.data?.user) {
+          setAuthUser(res.data.user)
+          try {
+            localStorage.setItem('fs_auth_user', JSON.stringify(res.data.user))
+          } catch {}
+        }
+      })
+      .catch(() => {})
+  }, [authToken])
+
   // Sync watchlist from SQLite database ONLY when authenticated
   useEffect(() => {
     if (!authToken) return
@@ -566,6 +583,11 @@ function App() {
             }}
             onOpenAuth={(mode) => {
               setAuthTabMode(mode || 'login')
+              setActiveTab('db_security')
+            }}
+            onAuthExpired={() => {
+              handleAuthChange(null, null)
+              setAuthTabMode('login')
               setActiveTab('db_security')
             }}
           />

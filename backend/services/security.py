@@ -25,12 +25,47 @@ _USERNAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{3,30}$')
 _EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 VALID_INTERVALS = frozenset({'1m', '5m', '15m', '1h', '1d'})
 
-# Ephemeral runtime fallback secret if SECRET_KEY env var is not configured
-_RUNTIME_SECRET = secrets.token_hex(32)
+def _load_or_create_persistent_secret() -> str:
+    """
+    Resolve a stable signing secret so tokens survive server restarts and work
+    across multiple serverless instances even when SECRET_KEY env var is unset.
+    """
+    env_secret = os.environ.get('SECRET_KEY', '').strip()
+    if env_secret:
+        return env_secret
+
+    # Serverless fallback: deterministic across all containers of the same deployment
+    if os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME'):
+        anchor = (
+            os.environ.get('VERCEL_PROJECT_PRODUCTION_URL')
+            or os.environ.get('VERCEL_URL')
+            or 'futurestocks-serverless'
+        )
+        return hashlib.sha256(f"futurestocks-signing-key::{anchor}".encode('utf-8')).hexdigest()
+
+    # Local/Railway persistent secret file inside backend/data/.secret_key
+    data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data'))
+    key_path = os.path.join(data_dir, '.secret_key')
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        if os.path.exists(key_path):
+            with open(key_path, 'r', encoding='utf-8') as f:
+                saved = f.read().strip()
+                if saved:
+                    return saved
+        generated = secrets.token_hex(32)
+        with open(key_path, 'w', encoding='utf-8') as f:
+            f.write(generated)
+        return generated
+    except OSError:
+        return hashlib.sha256(os.path.abspath(__file__).encode('utf-8')).hexdigest()
+
+
+_FALLBACK_SECRET = _load_or_create_persistent_secret()
 
 
 def _get_signing_secret() -> bytes:
-    secret = os.environ.get('SECRET_KEY', '').strip() or _RUNTIME_SECRET
+    secret = os.environ.get('SECRET_KEY', '').strip() or _FALLBACK_SECRET
     return secret.encode('utf-8')
 
 

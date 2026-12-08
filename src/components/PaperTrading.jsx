@@ -4,7 +4,7 @@ import { Wallet, TrendingUp, TrendingDown, RotateCcw, CheckCircle2, RefreshCw, D
 
 const INITIAL_BALANCE = 10000
 
-export default function PaperTrading({ symbol, livePrice, riskLevels, marketStatus, authToken, authUser, onSelectSymbol, onOpenAuth }) {
+export default function PaperTrading({ symbol, livePrice, riskLevels, marketStatus, authToken, authUser, onSelectSymbol, onOpenAuth, onAuthExpired }) {
   const [wallet, setWallet] = useState({ balance: INITIAL_BALANCE, openTrades: [], closedTrades: [] })
   const [coinPrices, setCoinPrices] = useState({})
   const [loadingPrices, setLoadingPrices] = useState(false)
@@ -41,10 +41,13 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
         })
         setDbSynced(true)
       }
-    } catch {
+    } catch (err) {
       setDbSynced(false)
+      if (err.response?.status === 401) {
+        onAuthExpired?.()
+      }
     }
-  }, [authHeaders, authToken])
+  }, [authHeaders, authToken, onAuthExpired])
 
   useEffect(() => {
     syncFromDatabase()
@@ -188,6 +191,11 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
         text: `Saved to database: ${direction} ${symbol} ($${amt.toFixed(2)} @ $${livePrice.toFixed(2)}).`
       })
     } catch (err) {
+      if (err.response?.status === 401) {
+        setFeedback({ type: 'error', text: 'Session expired or invalid. Please sign in again.' })
+        onAuthExpired?.()
+        return
+      }
       const msg = err.response?.data?.error
       if (msg) {
         setFeedback({ type: 'error', text: msg })
@@ -242,7 +250,11 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
         })
         return
       }
-    } catch {
+    } catch (err) {
+      if (err.response?.status === 401) {
+        onAuthExpired?.()
+        return
+      }
       // fallback below if offline
     }
 

@@ -1349,6 +1349,14 @@ def api_auth_me():
         user = get_user_by_id(ctx['user_id'])
         if user:
             return jsonify({"authenticated": True, "user": user})
+        return jsonify({
+            "authenticated": True,
+            "user": {
+                "id": ctx['user_id'],
+                "username": ctx['username'],
+                "role": ctx['role'],
+            }
+        })
     return jsonify({"authenticated": False, "user": {"username": "guest", "role": "guest"}})
 
 
