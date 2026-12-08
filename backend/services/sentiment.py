@@ -175,7 +175,7 @@ def get_news_sentiment(symbol: str, is_crypto: bool = False) -> dict:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)'
         }
-        response = requests.get(rss_url, headers=headers, timeout=6)
+        response = requests.get(rss_url, headers=headers, timeout=3.5)
 
         if response.status_code == 200:
             root = ET.fromstring(response.content)

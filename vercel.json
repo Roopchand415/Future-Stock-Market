@@ -6,7 +6,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 300,
-      "excludeFiles": "{node_modules/**,src/**,dist/**,tests/**,docs/**,public/**,backend/model_cache/**}"
+      "excludeFiles": "{node_modules/**,src/**,dist/**,tests/**,docs/**,public/**,backend/model_cache/**,backend/data/**}"
     }
   },
   "rewrites": [

@@ -23,6 +23,10 @@ def test_health_endpoint(client):
 
 
 def test_price_not_found(client):
-    res = client.get('/api/price/INVALID_TICKER_XYZ_999')
-    # Should return either 404 or gracefully handled error
-    assert res.status_code in (404, 500)
+    # Invalid characters/length -> 400 validation rejection
+    res_bad = client.get('/api/price/INVALID_TICKER_XYZ_999')
+    assert res_bad.status_code == 400
+
+    # Valid format but nonexistent ticker -> 404 or graceful error
+    res_missing = client.get('/api/price/ZZZZZZ999')
+    assert res_missing.status_code in (404, 500)

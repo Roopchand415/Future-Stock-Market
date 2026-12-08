@@ -1,15 +1,18 @@
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime
 import pandas as pd
+from services.cache import symbol_lookup_cache
 
 # CoinGecko API endpoints (free tier, no API key needed)
 COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
+_session = requests.Session()
 
 # Mapping of common crypto symbols to CoinGecko IDs
 CRYPTO_ID_MAP = {
     'BTC': 'bitcoin',
     'ETH': 'ethereum',
     'SOL': 'solana',
+    'BNB': 'binancecoin',
     'ADA': 'cardano',
     'DOT': 'polkadot',
     'DOGE': 'dogecoin',
@@ -26,42 +29,58 @@ CRYPTO_ID_MAP = {
     'VET': 'vechain',
     'FIL': 'filecoin',
     'TRX': 'tron',
-    'TRX': 'tron',
     'ETC': 'ethereum-classic',
-    'XAUUSD': 'tether-gold', # Map Gold to Tether Gold (XAUt)
+    'PEPE': 'pepe',
+    'SHIB': 'shiba-inu',
+    'TON': 'the-open-network',
+    'SUI': 'sui',
+    'NEAR': 'near',
+    'XAUUSD': 'tether-gold',
     'GOLD': 'tether-gold',
     'PAXG': 'pax-gold',
-    'XAUt': 'tether-gold'
+    'XAUT': 'tether-gold',
 }
 
 # Cache of symbols that are NOT cryptocurrencies to avoid redundant API requests
 FAILED_CRYPTO_LOOKUPS = {
     'AAPL', 'MSFT', 'GOOGL', 'GOOG', 'AMZN', 'TSLA', 'META', 'NVDA', 'NFLX', 'AMD',
     'INTC', 'DIS', 'PYPL', 'ADBE', 'NKE', 'SBUX', 'CSCO', 'ORCL', 'CMCSA', 'PEP',
-    'KO', 'JPM', 'BAC', 'WMT', 'PG', 'XOM', 'CVX', 'JNJ', 'MRK', 'HD', 'ABT', 'LLY'
+    'KO', 'JPM', 'BAC', 'WMT', 'PG', 'XOM', 'CVX', 'JNJ', 'MRK', 'HD', 'ABT', 'LLY',
+    'SPY', 'QQQ', 'DIA', 'IWM', 'VOO', 'VTI', 'BABA', 'UBER', 'COIN', 'MSTR', 'PLTR',
+    'SOFI', 'ARM', 'AVGO', 'TSM', 'COST', 'V', 'MA', 'UNH', 'GS', 'MS', 'BLK', 'IBM',
+    'CRM', 'QCOM', 'TXN', 'BA', 'CAT', 'F', 'GM', 'GC=F', 'SI=F', 'CL=F'
 }
 
 def is_crypto_symbol(symbol):
-    """Check if symbol is a known cryptocurrency, dynamically discovering it if necessary."""
-    base_symbol = symbol.replace('-USD', '').upper().replace('USDT', '')
-    
-    # 1. Check if already in the known map
-    if base_symbol in CRYPTO_ID_MAP:
-        return True
-        
-    # 2. Check if we already know this is NOT a cryptocurrency
-    if base_symbol in FAILED_CRYPTO_LOOKUPS:
+    """Check if symbol is a known cryptocurrency, using symbol_lookup_cache first."""
+    upper_raw = symbol.upper().strip()
+    if '=' in upper_raw or '.' in upper_raw:
         return False
 
-    # 3. Check if Binance has it (highly efficient, Binance has hundreds of pairs)
+    base_symbol = upper_raw.replace('-USD', '').replace('USDT', '')
+
+    # 0. Check fast 24h TTL cache
+    cached = symbol_lookup_cache.get(f"iscrypto_{base_symbol}")
+    if cached is not None:
+        return bool(cached)
+
+    # 1. Check if already in the known map
+    if base_symbol in CRYPTO_ID_MAP:
+        symbol_lookup_cache.set(f"iscrypto_{base_symbol}", True)
+        return True
+
+    # 2. Check if we already know this is NOT a cryptocurrency
+    if base_symbol in FAILED_CRYPTO_LOOKUPS or upper_raw in FAILED_CRYPTO_LOOKUPS:
+        symbol_lookup_cache.set(f"iscrypto_{base_symbol}", False)
+        return False
+
+    # 3. Check if Binance has it (fast single check)
     from services.binance_api import get_binance_klines
     try:
-        # Fetch minimal data to check existence
         df = get_binance_klines(base_symbol, limit=5)
         if df is not None and not df.empty:
-            # Dynamically map to lowercase name as a placeholder CoinGecko ID
             CRYPTO_ID_MAP[base_symbol] = base_symbol.lower()
-            print(f"Dynamically discovered crypto via Binance: {base_symbol}")
+            symbol_lookup_cache.set(f"iscrypto_{base_symbol}", True)
             return True
     except Exception as e:
         print(f"Binance quick check failed for {base_symbol}: {e}")
@@ -69,38 +88,20 @@ def is_crypto_symbol(symbol):
     # 4. Check CoinGecko Search API (handles coins not listed on Binance)
     try:
         url = f"{COINGECKO_BASE_URL}/search"
-        params = {'query': base_symbol}
-        response = requests.get(url, params=params, timeout=5)
+        response = _session.get(url, params={'query': base_symbol}, timeout=3)
         if response.status_code == 200:
-            data = response.json()
-            coins = data.get('coins', [])
+            coins = response.json().get('coins', [])
             for coin in coins:
-                if coin.get('symbol', '').upper() == base_symbol:
-                    coin_id = coin.get('id')
-                    if coin_id:
-                        CRYPTO_ID_MAP[base_symbol] = coin_id
-                        print(f"Dynamically discovered crypto via CoinGecko search: {base_symbol} -> {coin_id}")
-                        return True
+                if coin.get('symbol', '').upper() == base_symbol and coin.get('id'):
+                    CRYPTO_ID_MAP[base_symbol] = coin['id']
+                    symbol_lookup_cache.set(f"iscrypto_{base_symbol}", True)
+                    return True
     except Exception as e:
         print(f"CoinGecko search failed for {base_symbol}: {e}")
 
-    # 5. Check Yahoo Finance as a third fallback for discovery (resilient to cloud IP bans)
-    try:
-        import yfinance as yf
-        yf_symbol = f"{base_symbol}-USD"
-        # Fetch minimal history to check if the crypto ticker exists on Yahoo Finance
-        stock = yf.Ticker(yf_symbol)
-        df = stock.history(period="1d")
-        if df is not None and not df.empty:
-            CRYPTO_ID_MAP[base_symbol] = base_symbol.lower()
-            print(f"Dynamically discovered crypto via yfinance: {base_symbol}")
-            return True
-    except Exception as e:
-        print(f"yfinance discovery check failed for {base_symbol}: {e}")
-
-    # 6. Not found, add to negative cache to avoid future slow requests
-    print(f"Symbol {base_symbol} is not a known cryptocurrency. Caching as non-crypto.")
+    # 5. Cache negative lookup for 24h to avoid repeated 3-provider stalls
     FAILED_CRYPTO_LOOKUPS.add(base_symbol)
+    symbol_lookup_cache.set(f"iscrypto_{base_symbol}", False)
     return False
 
 def get_coingecko_id(symbol):

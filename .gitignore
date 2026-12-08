@@ -18,6 +18,9 @@ __pycache__/
 
 # Model persistence cache (auto-generated)
 backend/model_cache/
+backend/data/
+*.db
+*.sqlite*
 
 # Environment and IDE
 .env

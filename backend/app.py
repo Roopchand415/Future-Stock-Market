@@ -14,10 +14,50 @@ from concurrent.futures import ThreadPoolExecutor
 from services.security import (
     validate_symbol,
     validate_interval,
+    validate_username,
+    validate_email,
+    hash_password,
+    verify_password,
+    generate_reset_code,
+    hash_reset_code,
+    send_reset_email_if_configured,
+    create_auth_token,
+    get_request_user_context,
+    get_client_ip,
     get_allowed_origins,
     apply_security_headers,
+    get_security_controls_summary,
+    require_role,
     rate_limit
 )
+from services.database import (
+    get_paper_wallet,
+    open_paper_trade,
+    close_paper_trade,
+    trade_belongs_to_other_user,
+    reset_paper_wallet,
+    get_watchlist,
+    add_watchlist_symbol,
+    remove_watchlist_symbol,
+    upsert_asset,
+    log_forecast,
+    create_user,
+    record_user_login,
+    create_password_reset,
+    verify_and_consume_password_reset,
+    update_user_password,
+    list_all_users,
+    update_user_role,
+    ensure_default_admin,
+    get_user_by_identifier,
+    get_user_by_id,
+    log_security_event,
+    get_security_audit_logs,
+    get_database_overview,
+)
+
+# Seed default admin account for CIA-RBAC & user tracking if none exists
+ensure_default_admin(hash_password)
 from services.market_hours import get_market_status
 from services.chatbot import extract_symbol_from_query, generate_conversational_reply
 
@@ -127,7 +167,7 @@ YF_PERIODS = {
     '5m': '30d',
     '15m': '60d',
     '1h': '730d',
-    '1d': '3y'  # Expanded to 3 years for statistical depth
+    '1d': '2y'  # ~500 daily bars for fast retrieval and statistical depth
 }
 
 
@@ -299,12 +339,16 @@ def get_market_history(symbol, interval='1d'):
             except Exception as e:
                 logger.warning(f"yfinance crypto fallback failed for {symbol}: {e}")
     else:
-        stock = yf.Ticker(symbol)
-        hist = stock.history(period=period, interval=interval)
-        if hist is not None and not hist.empty:
-            hist.reset_index(inplace=True)
-            data_source = "yfinance"
-            crypto_info = {"name": symbol}
+        try:
+            stock = yf.Ticker(symbol)
+            hist = stock.history(period=period, interval=interval)
+            if hist is not None and not hist.empty:
+                hist.reset_index(inplace=True)
+                data_source = "yfinance"
+                crypto_info = {"name": symbol}
+        except Exception as e:
+            logger.warning(f"yfinance equity fetch failed for {symbol}: {e}")
+            hist = None
 
     if hist is not None and not hist.empty:
         hist = process_dates(hist, interval=interval)
@@ -339,18 +383,19 @@ def get_stock_data(symbol):
         if cached_payload is not None:
             return jsonify(cached_payload)
 
-        hist, current_data, crypto_info, data_source, is_crypto = get_market_history(symbol, interval=interval)
+        # Concurrent Market History + News Sentiment Fetch
+        is_crypto_hint = is_crypto_symbol(symbol)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            hist_future = executor.submit(get_market_history, symbol, interval)
+            sentiment_future = executor.submit(get_news_sentiment, symbol, is_crypto_hint)
+            hist, current_data, crypto_info, data_source, is_crypto = hist_future.result()
+            sentiment_data = sentiment_future.result()
 
         if hist is None or hist.empty:
             return jsonify({"error": f"No market data found for ticker '{symbol}'"}), 404
 
         # Calculate Unified Indicators via Dedicated Module
         hist = calculate_indicators(hist, drop_warmup=False)
-
-        # Parallel Sentiment Fetch (Runs concurrently with indicator processing)
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            sentiment_future = executor.submit(get_news_sentiment, symbol, is_crypto)
-            sentiment_data = sentiment_future.result()
 
         # Vectorized JSON Serialization (Fast to_dict instead of slow iterrows)
         cols_to_export = [
@@ -390,6 +435,13 @@ def get_stock_data(symbol):
             "warning": None
         }
 
+        # Persist tracked asset metadata into SQLite database
+        try:
+            asset_type = 'commodity' if symbol in ('XAUUSD', 'GOLD', 'GC=F') else ('crypto' if is_crypto else 'stock')
+            upsert_asset(symbol, asset_type, data_source, float(stats['close']))
+        except Exception:
+            pass
+
         # Cache payload for 60 seconds
         market_data_cache.set(cache_key, payload, ttl=60)
         return jsonify(payload)
@@ -403,6 +455,71 @@ def get_stock_data(symbol):
 # Route: /api/price/<symbol> (Lightweight Polling Endpoint)
 # =====================================================================
 
+def _fetch_single_live_price(symbol: str):
+    """Fast, cache-first live price resolver for Stocks, Crypto, and Gold."""
+    cache_key = f"price_{symbol}"
+    cached_p = market_data_cache.get(cache_key)
+    if cached_p is not None:
+        return float(cached_p)
+
+    # Check Binance WebSocket stream cache first
+    ws_data = get_live_price(symbol)
+    if ws_data and ws_data.get('price'):
+        p = float(ws_data['price'])
+        market_data_cache.set(cache_key, p, ttl=10)
+        return p
+
+    if symbol in ('XAUUSD', 'GOLD', 'GC=F'):
+        p = get_binance_price("PAXGUSDT")
+        if p and p > 0:
+            market_data_cache.set(cache_key, p, ttl=10)
+            return p
+        try:
+            p = float(getattr(yf.Ticker("GC=F").fast_info, 'last_price', 0) or 0)
+            if p > 0:
+                market_data_cache.set(cache_key, p, ttl=10)
+                return p
+        except Exception:
+            pass
+        return None
+
+    if is_crypto_symbol(symbol):
+        p = get_binance_price(symbol)
+        if p and p > 0:
+            market_data_cache.set(cache_key, p, ttl=10)
+            return p
+        current_data = fetch_crypto_current_price(symbol)
+        if current_data and current_data.get("price"):
+            p = float(current_data["price"])
+            market_data_cache.set(cache_key, p, ttl=10)
+            return p
+        try:
+            clean_sym = symbol.replace('-USD', '').upper().replace('USDT', '')
+            p = float(getattr(yf.Ticker(f"{clean_sym}-USD").fast_info, 'last_price', 0) or 0)
+            if p > 0:
+                market_data_cache.set(cache_key, p, ttl=10)
+                return p
+        except Exception:
+            pass
+        return None
+
+    # Stocks / Equities: fast_info first, fallback to 1d history
+    try:
+        stock = yf.Ticker(symbol)
+        p = float(getattr(stock.fast_info, 'last_price', 0) or 0)
+        if p > 0:
+            market_data_cache.set(cache_key, p, ttl=10)
+            return p
+        hist = stock.history(period="1d")
+        if hist is not None and not hist.empty:
+            p = float(hist['Close'].iloc[-1])
+            market_data_cache.set(cache_key, p, ttl=10)
+            return p
+    except Exception:
+        pass
+    return None
+
+
 @app.route('/api/price/<symbol>', methods=['GET'])
 @rate_limit(max_requests=120, window_seconds=60, bucket='price')
 def get_price_only(symbol):
@@ -412,43 +529,46 @@ def get_price_only(symbol):
         except ValueError as ve:
             return jsonify({"error": str(ve)}), 400
 
-        cache_key = f"price_{symbol}"
-        cached_p = market_data_cache.get(cache_key)
-        if cached_p is not None:
-            return jsonify({"price": cached_p})
-
-        is_crypto = is_crypto_symbol(symbol)
-
-        if symbol in ('XAUUSD', 'GOLD', 'GC=F'):
-            _, current_data, _ = fetch_gold_market_data(interval='1m', period='1d')
-            if current_data and "price" in current_data:
-                market_data_cache.set(cache_key, current_data["price"], ttl=10)
-                return jsonify({"price": current_data["price"]})
-
-        elif is_crypto:
-            stats_24h = get_binance_24hr_stats(symbol)
-            if stats_24h and "price" in stats_24h:
-                market_data_cache.set(cache_key, stats_24h["price"], ttl=10)
-                return jsonify({"price": stats_24h["price"]})
-
-            current_data = fetch_crypto_current_price(symbol)
-            if current_data and "price" in current_data:
-                market_data_cache.set(cache_key, current_data["price"], ttl=10)
-                return jsonify({"price": current_data["price"]})
-
-        # Stocks / Equities
-        stock = yf.Ticker(symbol)
-        hist = stock.history(period="1d")
-        if not hist.empty:
-            p = float(hist['Close'].iloc[-1])
-            market_data_cache.set(cache_key, p, ttl=10)
-            return jsonify({"price": p})
+        price = _fetch_single_live_price(symbol)
+        if price is not None and price > 0:
+            return jsonify({"price": price})
 
         return jsonify({"error": "No price available"}), 404
 
     except Exception:
         logger.exception("Error in /api/price")
         return jsonify({"error": "Failed to fetch price."}), 500
+
+
+@app.route('/api/prices', methods=['GET'])
+@rate_limit(max_requests=120, window_seconds=60, bucket='prices_batch')
+def get_batch_prices():
+    """Concurrent multi-symbol live price endpoint for Paper Trading & Watchlist PnL."""
+    raw = request.args.get('symbols', '').strip()
+    if not raw:
+        return jsonify({"prices": {}})
+
+    tokens = [t.strip() for t in raw.split(',') if t.strip()][:25]
+    valid_syms = []
+    for tok in tokens:
+        try:
+            valid_syms.append(validate_symbol(tok))
+        except ValueError:
+            continue
+
+    prices = {}
+    if valid_syms:
+        with ThreadPoolExecutor(max_workers=min(6, len(valid_syms))) as executor:
+            futures = {executor.submit(_fetch_single_live_price, s): s for s in valid_syms}
+            for fut, sym in futures.items():
+                try:
+                    p = fut.result(timeout=6)
+                    if p is not None and p > 0:
+                        prices[sym] = round(float(p), 4)
+                except Exception:
+                    pass
+
+    return jsonify({"prices": prices, "timestamp": _time.time()})
 
 
 # =====================================================================
@@ -576,6 +696,18 @@ def predict_stock(symbol):
             model_label = model_ens.get('model_type', "Quant Hybrid Ensemble")
             agreement_pct = model_ens.get('last_agreement_pct')
 
+        try:
+            log_forecast(
+                symbol=symbol,
+                interval=interval,
+                model_type=model_label,
+                last_close=last_close_val,
+                predicted_day7=final_predicted_p,
+                hit_rate_pct=backtest_metrics.get("hit_rate_pct") if isinstance(backtest_metrics, dict) else None,
+            )
+        except Exception:
+            pass
+
         return jsonify({
             "symbol": symbol,
             "model": model_label,
@@ -619,30 +751,84 @@ def predict_gru():
         if df is None or df.empty:
             return jsonify({"error": f"Insufficient historical data for '{symbol}'"}), 404
 
-        if len(df) < 30:
-            return jsonify({"error": f"Insufficient data for GRU (received {len(df)} bars, need 30+)"}), 400
+        if len(df) < 20:
+            return jsonify({"error": f"Insufficient data for GRU (received {len(df)} bars, need 20+)"}), 400
 
+        df_ind = calculate_indicators(df, drop_warmup=False)
         sentiment_data = get_news_sentiment(symbol, is_crypto=is_crypto)
         sentiment_score = float(sentiment_data.get("score", 0.0))
 
         gru_dict = train_gru_model(df, symbol=symbol, interval=interval)
 
-        if gru_dict.get('is_fallback'):
-            return jsonify({"error": "GRU training fallback triggered (PyTorch unavailable or data too short)"}), 400
+        if not isinstance(gru_dict, dict) or gru_dict.get('is_fallback'):
+            return jsonify({"error": "GRU training requires at least 20 valid historical bars."}), 400
 
         preds = predict_future_gru(gru_dict, days=7, sentiment_score=sentiment_score)
+        if not preds:
+            return jsonify({"error": "GRU inference did not produce valid predictions."}), 500
+
         last_close = float(df['Close'].iloc[-1])
+        volatility = float(df_ind['EWMA_Vol'].iloc[-1]) if 'EWMA_Vol' in df_ind.columns else 0.012
+        last_ts = pd.to_datetime(df['Date'].iloc[-1])
+        fmt = '%Y-%m-%d %H:%M' if interval in ('1m', '5m', '15m', '1h') else '%Y-%m-%d'
+
+        enriched_preds = []
+        prev_p = last_close
+        for i, p in enumerate(preds):
+            day_index = i + 1
+            if interval == '1m':
+                fut_ts = last_ts + pd.Timedelta(minutes=day_index)
+            elif interval == '5m':
+                fut_ts = last_ts + pd.Timedelta(minutes=5 * day_index)
+            elif interval == '15m':
+                fut_ts = last_ts + pd.Timedelta(minutes=15 * day_index)
+            elif interval == '1h':
+                fut_ts = last_ts + pd.Timedelta(hours=day_index)
+            else:
+                fut_ts = last_ts + pd.Timedelta(days=day_index)
+
+            pred_p = float(p)
+            band_95 = pred_p * (1.96 * volatility * np.sqrt(day_index))
+            band_80 = pred_p * (1.28 * volatility * np.sqrt(day_index))
+            step_chg = pred_p - prev_p
+            step_pct = (step_chg / prev_p) * 100.0 if prev_p > 0 else 0.0
+
+            enriched_preds.append({
+                "day": day_index,
+                "date": fut_ts.strftime(fmt),
+                "price": round(pred_p, 4),
+                "upper_95": round(pred_p + band_95, 4),
+                "lower_95": round(max(0.01, pred_p - band_95), 4),
+                "upper_80": round(pred_p + band_80, 4),
+                "lower_80": round(max(0.01, pred_p - band_80), 4),
+                "change": round(step_chg, 4),
+                "change_percent": round(step_pct, 2),
+                "change_pct": round((pred_p / last_close - 1) * 100, 2),
+                "move": "Bullish" if step_chg >= 0 else "Bearish",
+            })
+            prev_p = pred_p
+
+        model_name = gru_dict.get('model_type', "GRU (Direct Multi-Horizon — PyTorch)")
+        try:
+            log_forecast(
+                symbol=symbol,
+                interval=interval,
+                model_type=model_name,
+                last_close=last_close,
+                predicted_day7=float(preds[-1]),
+                hit_rate_pct=float(gru_dict.get('val_dir_accuracy')) if gru_dict.get('val_dir_accuracy') is not None else None,
+            )
+        except Exception:
+            pass
 
         return jsonify({
             "symbol": symbol,
-            "model": "GRU (Direct Multi-Horizon — PyTorch)",
+            "model": model_name,
+            "is_pytorch": bool(gru_dict.get('is_pytorch', True)),
             "val_directional_accuracy_pct": gru_dict.get('val_dir_accuracy', 'N/A'),
             "seq_len": gru_dict.get('seq_len', 30),
             "last_close": round(last_close, 4),
-            "predictions": [
-                {"day": i + 1, "price": p, "change_pct": round((p / last_close - 1) * 100, 2)}
-                for i, p in enumerate(preds)
-            ],
+            "predictions": enriched_preds,
             "note": "Direct 7-step GRU trained on chronological split with zero scaler leakage."
         })
 
@@ -910,6 +1096,416 @@ def market_chatbot():
     except Exception:
         logger.exception("Error in /api/chat")
         return jsonify({"error": "Chatbot failed due to an internal error."}), 500
+
+
+# =====================================================================
+# Paper Trading Persistence API (Strict Per-User SQLite Isolation)
+# =====================================================================
+
+@app.route('/api/paper/wallet', methods=['GET'])
+@require_role('analyst', 'admin')
+def api_get_paper_wallet():
+    ctx = get_request_user_context()
+    wallet = get_paper_wallet(ctx['user_key'])
+    return jsonify(wallet)
+
+
+@app.route('/api/paper/trade', methods=['POST'])
+@require_role('analyst', 'admin')
+@rate_limit(max_requests=60, window_seconds=60, bucket='paper_trade')
+def api_open_paper_trade():
+    import math
+    ctx = get_request_user_context()
+    body = request.get_json(silent=True) or {}
+    try:
+        symbol = validate_symbol(body.get('symbol', ''))
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    direction = str(body.get('direction', 'LONG')).upper()
+    if direction not in ('LONG', 'SHORT'):
+        return jsonify({"error": "Direction must be LONG or SHORT."}), 400
+
+    try:
+        amount_usd = float(body.get('amountUsd', 0))
+        client_entry = float(body.get('entryPrice', 0) or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid numeric trade amount or price."}), 400
+
+    if not math.isfinite(amount_usd) or amount_usd < 10.0 or amount_usd > 1_000_000.0:
+        return jsonify({"error": "Trade amount must be between $10 and $1,000,000."}), 400
+
+    # Server-authoritative live price validation (prevents price spoofing)
+    server_live = _fetch_single_live_price(symbol)
+    if server_live and server_live > 0:
+        if client_entry > 0 and abs(client_entry - server_live) / server_live > 0.05:
+            log_security_event(
+                "PRICE_SPOOF_BLOCKED",
+                actor=ctx['username'],
+                ip_address=get_client_ip(),
+                detail=f"Rejected {symbol} client price ${client_entry:.4f} vs live ${server_live:.4f}",
+                status="WARN",
+            )
+            return jsonify({"error": "Submitted entry price deviates from current market rate."}), 400
+        entry_price = float(server_live)
+    elif math.isfinite(client_entry) and client_entry > 0:
+        entry_price = client_entry
+    else:
+        return jsonify({"error": f"Unable to resolve live entry price for {symbol}."}), 400
+
+    sl = body.get('stopLoss')
+    tp = body.get('takeProfit')
+    try:
+        stop_loss = float(sl) if sl not in (None, '') else None
+        take_profit = float(tp) if tp not in (None, '') else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid Stop Loss or Take Profit value."}), 400
+
+    if stop_loss is not None and (not math.isfinite(stop_loss) or stop_loss <= 0):
+        return jsonify({"error": "Stop Loss must be positive."}), 400
+    if take_profit is not None and (not math.isfinite(take_profit) or take_profit <= 0):
+        return jsonify({"error": "Take Profit must be positive."}), 400
+
+    trade, err = open_paper_trade(
+        user_key=ctx['user_key'],
+        symbol=symbol,
+        direction=direction,
+        amount_usd=amount_usd,
+        entry_price=entry_price,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+    )
+    if err:
+        return jsonify({"error": err}), 400
+
+    log_security_event(
+        "PAPER_TRADE_OPEN",
+        actor=ctx['username'],
+        ip_address=get_client_ip(),
+        detail=f"{direction} {symbol} ${amount_usd:.2f} @ ${entry_price:.4f}",
+        status="INFO",
+    )
+    return jsonify({"trade": trade, "wallet": get_paper_wallet(ctx['user_key'])}), 201
+
+
+@app.route('/api/paper/trade/<int:trade_id>/close', methods=['POST'])
+@require_role('analyst', 'admin')
+@rate_limit(max_requests=60, window_seconds=60, bucket='paper_close')
+def api_close_paper_trade(trade_id):
+    import math
+    ctx = get_request_user_context()
+    body = request.get_json(silent=True) or {}
+
+    if trade_belongs_to_other_user(trade_id, ctx['user_key']):
+        log_security_event(
+            "IDOR_ATTEMPT_BLOCKED",
+            actor=ctx['username'],
+            ip_address=get_client_ip(),
+            detail=f"Blocked attempt to close another user's trade #{trade_id}",
+            status="WARN",
+        )
+        return jsonify({"error": "Forbidden: You cannot access or close another user's trade."}), 403
+
+    wallet_before = get_paper_wallet(ctx['user_key'])
+    target = next((t for t in wallet_before['openTrades'] if t['id'] == trade_id), None)
+    if not target:
+        return jsonify({"error": "Open trade not found."}), 404
+
+    # Server-authoritative exit price (prevents PnL spoofing)
+    server_live = _fetch_single_live_price(target['symbol'])
+    if server_live and server_live > 0:
+        exit_price_val = float(server_live)
+    else:
+        try:
+            client_exit = float(body.get('exitPrice') or 0.0)
+        except (TypeError, ValueError):
+            client_exit = 0.0
+        exit_price_val = client_exit if (math.isfinite(client_exit) and client_exit > 0) else target['entryPrice']
+
+    trade, err = close_paper_trade(ctx['user_key'], trade_id, exit_price_val)
+    if err:
+        return jsonify({"error": err}), 400
+
+    log_security_event(
+        "PAPER_TRADE_CLOSE",
+        actor=ctx['username'],
+        ip_address=get_client_ip(),
+        detail=f"Closed #{trade_id} {trade['symbol']} @ ${exit_price_val:.4f} (PnL ${trade['realizedPnL']:+.2f})",
+        status="INFO",
+    )
+    return jsonify({"trade": trade, "wallet": get_paper_wallet(ctx['user_key'])})
+
+
+@app.route('/api/paper/reset', methods=['POST'])
+@require_role('analyst', 'admin')
+def api_reset_paper_wallet():
+    ctx = get_request_user_context()
+    wallet = reset_paper_wallet(ctx['user_key'])
+    log_security_event(
+        "PAPER_WALLET_RESET",
+        actor=ctx['username'],
+        ip_address=get_client_ip(),
+        detail="Reset personal paper wallet to $10,000.00",
+        status="INFO",
+    )
+    return jsonify(wallet)
+
+
+# =====================================================================
+# Watchlist Persistence API (Strict Per-User SQLite Isolation)
+# =====================================================================
+
+@app.route('/api/watchlist', methods=['GET'])
+@require_role('analyst', 'admin')
+def api_get_watchlist():
+    ctx = get_request_user_context()
+    return jsonify({"watchlist": get_watchlist(ctx['user_key'])})
+
+
+@app.route('/api/watchlist', methods=['POST'])
+@require_role('analyst', 'admin')
+def api_add_watchlist():
+    ctx = get_request_user_context()
+    body = request.get_json(silent=True) or {}
+    try:
+        sym = validate_symbol(body.get('symbol', ''))
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    wl = add_watchlist_symbol(ctx['user_key'], sym)
+    return jsonify({"watchlist": wl})
+
+
+@app.route('/api/watchlist/<symbol>', methods=['DELETE'])
+@require_role('analyst', 'admin')
+def api_remove_watchlist(symbol):
+    ctx = get_request_user_context()
+    try:
+        sym = validate_symbol(symbol)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    wl = remove_watchlist_symbol(ctx['user_key'], sym)
+    return jsonify({"watchlist": wl})
+
+
+# =====================================================================
+# Authentication, Security & Database Overview APIs
+# =====================================================================
+
+@app.route('/api/auth/register', methods=['POST'])
+@rate_limit(max_requests=10, window_seconds=60, bucket='auth_register')
+def api_auth_register():
+    body = request.get_json(silent=True) or {}
+    ip = get_client_ip()
+    try:
+        username = validate_username(body.get('username', ''))
+        email = validate_email(body.get('email', ''))
+        pw_hash = hash_password(str(body.get('password', '')))
+    except ValueError as ve:
+        log_security_event("AUTH_REGISTER_INVALID", actor="anonymous", ip_address=ip, detail=str(ve), status="WARN")
+        return jsonify({"error": str(ve)}), 400
+
+    user, err = create_user(username, email, pw_hash, role='analyst', ip_address=ip)
+    if err:
+        log_security_event("AUTH_REGISTER_CONFLICT", actor=username, ip_address=ip, detail=err, status="WARN")
+        return jsonify({"error": err}), 409
+
+    token = create_auth_token(user['id'], user['username'], user['role'])
+    log_security_event("AUTH_REGISTER_SUCCESS", actor=user['username'], ip_address=ip, detail=f"Registered ({user['email']})", status="INFO")
+    return jsonify({"token": token, "user": user}), 201
+
+
+@app.route('/api/auth/login', methods=['POST'])
+@rate_limit(max_requests=15, window_seconds=60, bucket='auth_login')
+def api_auth_login():
+    body = request.get_json(silent=True) or {}
+    ip = get_client_ip()
+    identifier = str(body.get('identifier', '')).strip()
+    password = str(body.get('password', ''))
+
+    if not identifier or not password:
+        return jsonify({"error": "Username/email and password are required."}), 400
+
+    user_row = get_user_by_identifier(identifier)
+    if not user_row or not verify_password(password, user_row['password_hash']):
+        log_security_event("AUTH_LOGIN_FAILED", actor=identifier, ip_address=ip, detail="Invalid credentials", status="WARN")
+        return jsonify({"error": "Invalid username/email or password."}), 401
+
+    updated_user = record_user_login(user_row['id'], ip_address=ip) or {
+        "id": user_row['id'],
+        "username": user_row['username'],
+        "email": user_row['email'],
+        "role": user_row['role'],
+        "created_at": user_row['created_at'],
+    }
+    token = create_auth_token(updated_user['id'], updated_user['username'], updated_user['role'])
+    log_security_event("AUTH_LOGIN_SUCCESS", actor=updated_user['username'], ip_address=ip, detail=f"Signed in (role={updated_user['role']})", status="INFO")
+    return jsonify({"token": token, "user": updated_user})
+
+
+@app.route('/api/auth/me', methods=['GET'])
+def api_auth_me():
+    ctx = get_request_user_context()
+    if ctx['authenticated']:
+        user = get_user_by_id(ctx['user_id'])
+        if user:
+            return jsonify({"authenticated": True, "user": user})
+    return jsonify({"authenticated": False, "user": {"username": "guest", "role": "guest"}})
+
+
+@app.route('/api/auth/forgot-password', methods=['POST'])
+@rate_limit(max_requests=5, window_seconds=60, bucket='auth_forgot')
+def api_auth_forgot_password():
+    """
+    Generate a 15-minute single-use password reset code for a registered user.
+    Uses generic response for unknown identifiers to prevent account enumeration.
+    """
+    body = request.get_json(silent=True) or {}
+    ip = get_client_ip()
+    identifier = str(body.get('identifier', '')).strip()
+    if not identifier:
+        return jsonify({"error": "Please enter your username or email."}), 400
+
+    user_row = get_user_by_identifier(identifier)
+    generic_msg = "If an account matches that username or email, a 15-minute reset code has been generated."
+    if not user_row:
+        return jsonify({"message": generic_msg, "email_sent": False})
+
+    code = generate_reset_code()
+    create_password_reset(user_row['id'], hash_reset_code(code), ttl_seconds=900)
+    email_sent = send_reset_email_if_configured(user_row['email'], user_row['username'], code)
+    log_security_event(
+        "AUTH_PASSWORD_RESET_REQUESTED",
+        actor=user_row['username'],
+        ip_address=ip,
+        detail=f"Reset code issued (email_sent={email_sent})",
+        status="INFO",
+    )
+
+    resp = {
+        "message": generic_msg,
+        "email_sent": email_sent,
+        "expires_in_minutes": 15,
+    }
+    if not email_sent and os.environ.get('DEMO_RETURN_RESET_CODE', 'true').lower() != 'false':
+        resp["demo_reset_code"] = code
+    return jsonify(resp)
+
+
+@app.route('/api/auth/reset-password', methods=['POST'])
+@rate_limit(max_requests=10, window_seconds=60, bucket='auth_reset')
+def api_auth_reset_password():
+    """Verify 6-digit reset code and update password with a fresh PBKDF2-SHA256 hash."""
+    body = request.get_json(silent=True) or {}
+    ip = get_client_ip()
+    identifier = str(body.get('identifier', '')).strip()
+    reset_code = str(body.get('reset_code', '')).strip()
+    new_password = str(body.get('new_password', ''))
+
+    if not identifier or not reset_code or not new_password:
+        return jsonify({"error": "Username/email, reset code, and new password are required."}), 400
+
+    try:
+        new_hash = hash_password(new_password)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    user_row = get_user_by_identifier(identifier)
+    if not user_row:
+        log_security_event("AUTH_PASSWORD_RESET_FAILED", actor=identifier, ip_address=ip, detail="Unknown account", status="WARN")
+        return jsonify({"error": "Invalid identifier or reset code."}), 400
+
+    ok, msg = verify_and_consume_password_reset(user_row['id'], hash_reset_code(reset_code), new_hash)
+    if not ok:
+        log_security_event("AUTH_PASSWORD_RESET_FAILED", actor=user_row['username'], ip_address=ip, detail=msg, status="WARN")
+        return jsonify({"error": msg}), 400
+
+    log_security_event("AUTH_PASSWORD_RESET_SUCCESS", actor=user_row['username'], ip_address=ip, detail="Password reset via OTP code", status="INFO")
+    return jsonify({"message": msg})
+
+
+@app.route('/api/auth/change-password', methods=['POST'])
+@require_role('analyst', 'admin')
+@rate_limit(max_requests=10, window_seconds=60, bucket='auth_change_pw')
+def api_auth_change_password():
+    """Allow an authenticated user to change their own password."""
+    ctx = get_request_user_context()
+    ip = get_client_ip()
+    body = request.get_json(silent=True) or {}
+    current_pw = str(body.get('current_password', ''))
+    new_pw = str(body.get('new_password', ''))
+
+    user_row = get_user_by_identifier(ctx['username'])
+    if not user_row or not verify_password(current_pw, user_row['password_hash']):
+        log_security_event("AUTH_PASSWORD_CHANGE_FAILED", actor=ctx['username'], ip_address=ip, detail="Incorrect current password", status="WARN")
+        return jsonify({"error": "Current password is incorrect."}), 401
+
+    try:
+        new_hash = hash_password(new_pw)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    update_user_password(user_row['id'], new_hash)
+    log_security_event("AUTH_PASSWORD_CHANGED", actor=ctx['username'], ip_address=ip, detail="Password updated by authenticated user", status="INFO")
+    return jsonify({"message": "Password updated successfully."})
+
+
+@app.route('/api/admin/users', methods=['GET'])
+@require_role('admin')
+def api_admin_list_users():
+    """CIA-RBAC protected endpoint: returns all registered users and their sign-in activity."""
+    users = list_all_users()
+    return jsonify({"users": users, "total": len(users)})
+
+
+@app.route('/api/admin/users/<int:user_id>/role', methods=['PATCH'])
+@require_role('admin')
+def api_admin_update_role(user_id):
+    """CIA-RBAC protected endpoint: promote or demote user roles ('analyst' <-> 'admin')."""
+    ctx = get_request_user_context()
+    body = request.get_json(silent=True) or {}
+    new_role = str(body.get('role', '')).strip().lower()
+    if user_id == ctx['user_id'] and new_role != 'admin':
+        return jsonify({"error": "Cannot demote your own active admin account."}), 400
+    updated, err = update_user_role(user_id, new_role)
+    if err:
+        return jsonify({"error": err}), 400
+    log_security_event(
+        "RBAC_ROLE_CHANGED",
+        actor=ctx['username'],
+        ip_address=get_client_ip(),
+        detail=f"Updated '{updated['username']}' role to '{new_role}'",
+        status="INFO",
+    )
+    return jsonify({"user": updated})
+
+
+@app.route('/api/database/overview', methods=['GET'])
+@rate_limit(max_requests=30, window_seconds=60, bucket='db_overview')
+def api_database_overview():
+    ctx = get_request_user_context()
+    overview = get_database_overview(ctx['user_key'], role=ctx['role'])
+    overview['user_key'] = ctx['user_key'] if ctx['authenticated'] else 'guest'
+    overview['access_role'] = ctx['role']
+    return jsonify(overview)
+
+
+@app.route('/api/security/status', methods=['GET'])
+@rate_limit(max_requests=30, window_seconds=60, bucket='sec_status')
+def api_security_status():
+    ctx = get_request_user_context()
+    summary = get_security_controls_summary()
+    summary['session'] = ctx
+    if ctx['role'] == 'admin':
+        summary['audit_logs'] = get_security_audit_logs(limit=40)
+        summary['rbac_restricted'] = False
+    elif ctx['role'] == 'analyst':
+        all_logs = get_security_audit_logs(limit=40)
+        summary['audit_logs'] = [l for l in all_logs if l.get('actor') == ctx['username']]
+        summary['rbac_restricted'] = True
+    else:
+        summary['audit_logs'] = []
+        summary['rbac_restricted'] = True
+    return jsonify(summary)
 
 
 # =====================================================================

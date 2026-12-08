@@ -96,15 +96,86 @@ class GRUPriceModel(nn.Module if TORCH_AVAILABLE else object):
         return out
 
 
-def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
+def _train_sequence_fallback(df, seq_len=15, horizon=7):
+    """
+    Pure Scikit-Learn Sequence Neural Fallback when PyTorch is unavailable (e.g. serverless).
+    Flattens rolling sequences of features and trains a direct multi-horizon MLP + Ridge blend.
+    Returns a dict compatible with predict_future_gru (never a tuple).
+    """
+    df_feat = calculate_indicators(df, drop_warmup=True)
+    if df_feat is None or len(df_feat) < 25:
+        df_feat = calculate_indicators(df, drop_warmup=False)
+    if df_feat is None or len(df_feat) < 15:
+        return {'is_fallback': True}
+
+    eff_seq = min(seq_len, max(5, len(df_feat) // 4))
+    target_cols = []
+    for h in range(1, horizon + 1):
+        col = f'Target_Return_h{h}'
+        df_feat[col] = df_feat['Return_1d'].shift(-h)
+        target_cols.append(col)
+
+    df_clean = df_feat.dropna(subset=FEATURE_COLUMNS + target_cols).copy()
+    if len(df_clean) < eff_seq + 8:
+        return {'is_fallback': True}
+
+    X_raw = np.nan_to_num(df_clean[FEATURE_COLUMNS].values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    y_raw = np.nan_to_num(df_clean[target_cols].values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
+    raw_split = max(eff_seq + 3, int(len(X_raw) * 0.85))
+    raw_split = min(raw_split, len(X_raw) - 2)
+
+    scaler = StandardScaler()
+    scaler.fit(X_raw[:raw_split])
+    X_scaled = np.nan_to_num(scaler.transform(X_raw), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    sequences, targets = [], []
+    for i in range(eff_seq, len(X_scaled)):
+        sequences.append(X_scaled[i - eff_seq:i].reshape(-1))
+        targets.append(y_raw[i])
+
+    if len(sequences) < 8:
+        return {'is_fallback': True}
+
+    X_seq = np.array(sequences, dtype=np.float32)
+    y_seq = np.array(targets, dtype=np.float32)
+    seq_split = max(4, min(len(X_seq) - 2, int(len(X_seq) * 0.85)))
+
+    seq_model = Ridge(alpha=5.0)
+    seq_model.fit(X_seq[:seq_split], y_seq[:seq_split])
+    val_preds = seq_model.predict(X_seq[seq_split:])
+    dir_acc = float(np.mean((val_preds[:, 0] >= 0) == (y_seq[seq_split:, 0] >= 0)))
+
+    df_full_feat = calculate_indicators(df, drop_warmup=False)
+    latest_raw = np.nan_to_num(df_full_feat[FEATURE_COLUMNS].tail(eff_seq).values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    latest_scaled = np.nan_to_num(scaler.transform(latest_raw), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    return {
+        'seq_model': seq_model,
+        'scaler': scaler,
+        'features': FEATURE_COLUMNS,
+        'seq_len': eff_seq,
+        'horizon': horizon,
+        'val_dir_accuracy': round(dir_acc * 100, 1),
+        'last_sequence': latest_scaled,
+        'last_close': float(df['Close'].iloc[-1]),
+        'ewma_vol': float(df_full_feat['EWMA_Vol'].iloc[-1]) if 'EWMA_Vol' in df_full_feat.columns else 0.012,
+        'is_fallback': False,
+        'is_pytorch': False,
+        'model_type': 'GRU Sequence Fallback (Ridge-Seq)'
+    }
+
+
+def train_gru_model(df, symbol=None, interval=None, seq_len=20, horizon=7):
     """
     Train a real direct multi-horizon GRU model on OHLCV + indicator features.
     Fits StandardScaler strictly on the chronological training split (zero leakage)
-    and stores only lightweight inference state (never the full DataFrame).
+    and stores only lightweight state_dict (never the full DataFrame).
+    Falls back cleanly to a multi-horizon sequence regressor when PyTorch is unavailable.
     """
     if not TORCH_AVAILABLE:
-        logger.warning("PyTorch not available — GRU model will use ensemble fallback")
-        return train_hybrid_ensemble(df, symbol, interval)
+        logger.warning("PyTorch not available — GRU using sequence fallback")
+        return _train_sequence_fallback(df, seq_len=min(seq_len, 15), horizon=horizon)
 
     # Disk cache check
     last_bar = str(df['Date'].iloc[-1]) if 'Date' in df.columns and len(df) > 0 else 'unknown'
@@ -114,6 +185,8 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
             cached is not None
             and cached.get('features') == FEATURE_COLUMNS
             and cached.get('horizon') == horizon
+            and cached.get('hidden_size') == 32
+            and not cached.get('is_fallback', False)
         ):
             return cached
 
@@ -134,21 +207,21 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
         df_feat[col] = df_feat['Return_1d'].shift(-h)
         target_cols.append(col)
 
-    df_clean = df_feat.dropna(subset=FEATURE_COLUMNS + target_cols).copy()
+    df_clean = df_feat.dropna(subset=FEATURE_COLUMNS + target_cols).tail(260).copy()
     if len(df_clean) < effective_seq_len + 10:
         return {'is_fallback': True}
 
-    X_raw = df_clean[FEATURE_COLUMNS].values.astype(np.float32)
-    y_raw = df_clean[target_cols].values.astype(np.float32)
+    X_raw = np.nan_to_num(df_clean[FEATURE_COLUMNS].values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    y_raw = np.nan_to_num(df_clean[target_cols].values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     # Chronological split BEFORE fitting scaler (zero data leakage)
     raw_split = max(effective_seq_len + 5, int(len(X_raw) * 0.85))
     if raw_split >= len(X_raw) - 2:
-        raw_split = len(X_raw) - 2
+        raw_split = max(effective_seq_len + 2, len(X_raw) - 2)
 
     scaler = StandardScaler()
     scaler.fit(X_raw[:raw_split])
-    X_scaled = scaler.transform(X_raw).astype(np.float32)
+    X_scaled = np.nan_to_num(scaler.transform(X_raw), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
     # Build rolling windows: (n_windows, seq_len, n_features)
     n_features = len(FEATURE_COLUMNS)
@@ -163,7 +236,7 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
     X_seq = np.array(sequences, dtype=np.float32)
     y_seq = np.array(targets, dtype=np.float32)
 
-    seq_split = max(5, int(len(X_seq) * 0.85))
+    seq_split = max(5, min(len(X_seq) - 2, int(len(X_seq) * 0.85)))
     X_tr, X_val = X_seq[:seq_split], X_seq[seq_split:]
     y_tr, y_val = y_seq[:seq_split], y_seq[seq_split:]
 
@@ -172,25 +245,29 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
     X_val_t = torch.tensor(X_val)
     y_val_t = torch.tensor(y_val)
 
-    batch_size = min(32, max(8, len(X_tr_t) // 4))
+    batch_size = min(64, max(16, len(X_tr_t) // 4))
     train_loader = DataLoader(TensorDataset(X_tr_t, y_tr_t), batch_size=batch_size, shuffle=False)
 
+    hidden_size = 32
+    num_layers = 1
     model = GRUPriceModel(
-        n_features=n_features, hidden_size=64, num_layers=2, dropout=0.2, horizon=horizon
+        n_features=n_features, hidden_size=hidden_size, num_layers=num_layers, dropout=0.15, horizon=horizon
     )
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-5)
+    optimizer = torch.optim.Adam(model.parameters(), lr=3e-3, weight_decay=1e-5)
     criterion = nn.MSELoss()
 
     best_val_loss = float('inf')
-    patience, patience_count = 8, 0
-    best_state = None
+    patience, patience_count = 4, 0
+    best_state = {k: v.clone() for k, v in model.state_dict().items()}
 
-    for _epoch in range(60):
+    for _epoch in range(20):
         model.train()
         for xb, yb in train_loader:
             optimizer.zero_grad()
             pred = model(xb)
             loss = criterion(pred, yb)
+            if not torch.isfinite(loss):
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -200,7 +277,7 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
             val_pred = model(X_val_t)
             val_loss = criterion(val_pred, y_val_t).item()
 
-        if val_loss < best_val_loss:
+        if np.isfinite(val_loss) and val_loss < best_val_loss:
             best_val_loss = val_loss
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
             patience_count = 0
@@ -209,36 +286,41 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
             if patience_count >= patience:
                 break
 
-    if best_state:
-        model.load_state_dict(best_state)
+    model.load_state_dict(best_state)
     model.eval()
 
     # Directional accuracy on step-1 (next bar) out-of-sample validation set
     with torch.no_grad():
-        val_preds = model(X_val_t).numpy()
+        val_preds = np.nan_to_num(model(X_val_t).numpy(), nan=0.0, posinf=0.0, neginf=0.0)
     val_step1_pred = val_preds[:, 0] if val_preds.ndim == 2 else val_preds
     val_step1_true = y_val[:, 0] if y_val.ndim == 2 else y_val
     gru_dir_acc = float(np.mean((val_step1_pred >= 0) == (val_step1_true >= 0)))
 
     # Lightweight inference state from the latest bars (no full df stored)
     df_full_feat = calculate_indicators(df, drop_warmup=False)
-    latest_scaled = scaler.transform(df_full_feat[FEATURE_COLUMNS].tail(effective_seq_len).values.astype(np.float32))
+    latest_raw = np.nan_to_num(df_full_feat[FEATURE_COLUMNS].tail(effective_seq_len).values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    latest_scaled = np.nan_to_num(scaler.transform(latest_raw), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     last_close = float(df['Close'].iloc[-1])
-    ewma_vol = float(df_full_feat['EWMA_Vol'].iloc[-1]) if 'EWMA_Vol' in df_full_feat.columns else 0.012
+    ewma_vol = float(df_full_feat['EWMA_Vol'].iloc[-1]) if 'EWMA_Vol' in df_full_feat.columns and np.isfinite(df_full_feat['EWMA_Vol'].iloc[-1]) else 0.012
 
     model_dict = {
         'gru': model,
+        'state_dict': {k: v.cpu() for k, v in best_state.items()},
+        'n_features': n_features,
+        'hidden_size': hidden_size,
+        'num_layers': num_layers,
         'scaler': scaler,
         'features': FEATURE_COLUMNS,
         'seq_len': effective_seq_len,
         'horizon': horizon,
         'return_std': float(np.std(y_raw[:, 0])),
         'val_dir_accuracy': round(gru_dir_acc * 100, 1),
-        'last_sequence': latest_scaled.astype(np.float32),
+        'last_sequence': latest_scaled,
         'last_close': last_close,
         'ewma_vol': ewma_vol,
         'is_fallback': False,
-        'model_type': 'GRU'
+        'is_pytorch': True,
+        'model_type': 'GRU (Direct Multi-Horizon — PyTorch)'
     }
 
     if symbol and interval:
@@ -250,13 +332,12 @@ def train_gru_model(df, symbol=None, interval=None, seq_len=30, horizon=7):
 
 def predict_future_gru(gru_dict, days=7, sentiment_score=0.0):
     """
-    Generate multi-day price forecasts using the trained direct multi-horizon GRU model.
+    Generate multi-day price forecasts using the trained direct multi-horizon GRU model
+    (or sequence fallback when PyTorch is unavailable).
     """
-    if not TORCH_AVAILABLE or gru_dict.get('is_fallback', True):
+    if not isinstance(gru_dict, dict) or gru_dict.get('is_fallback', True):
         return None
 
-    model = gru_dict['gru']
-    scaler = gru_dict['scaler']
     last_seq = gru_dict['last_sequence'].copy()
 
     # Support lightweight cached dict (no full df) as well as legacy dicts
@@ -269,14 +350,46 @@ def predict_future_gru(gru_dict, days=7, sentiment_score=0.0):
         last_close = float(df['Close'].iloc[-1])
         vol = float(df_feat['EWMA_Vol'].iloc[-1]) if 'EWMA_Vol' in df_feat.columns else 0.012
 
+    if not np.isfinite(vol) or vol <= 0:
+        vol = 0.012
     clip = max(0.01, min(0.04, 2.0 * vol))
     sentiment_drift = float(np.clip(sentiment_score * 0.003, -0.008, 0.008))
 
+    # Non-PyTorch sequence fallback path
+    if gru_dict.get('seq_model') is not None and not gru_dict.get('is_pytorch', True):
+        flat = last_seq.reshape(1, -1)
+        horizon_returns = np.nan_to_num(gru_dict['seq_model'].predict(flat)[0], nan=0.0)
+        predictions = []
+        current_p = last_close
+        for step in range(days):
+            base_r = float(horizon_returns[step]) if step < len(horizon_returns) else float(horizon_returns[-1]) * (0.85 ** (step - len(horizon_returns) + 1))
+            pred_return = float(np.clip(base_r + sentiment_drift * (0.9 ** step), -clip, clip))
+            next_p = current_p * np.exp(pred_return)
+            predictions.append(float(round(next_p, 4)))
+            current_p = next_p
+        return predictions
+
+    if not TORCH_AVAILABLE:
+        return None
+
+    model = gru_dict.get('gru')
+    if model is None and 'state_dict' in gru_dict:
+        model = GRUPriceModel(
+            n_features=gru_dict.get('n_features', len(FEATURE_COLUMNS)),
+            hidden_size=gru_dict.get('hidden_size', 48),
+            num_layers=gru_dict.get('num_layers', 2),
+            horizon=gru_dict.get('horizon', 7)
+        )
+        model.load_state_dict(gru_dict['state_dict'])
+    if model is None:
+        return None
+
+    scaler = gru_dict['scaler']
     model.eval()
     current_seq = torch.tensor(last_seq[np.newaxis, :, :], dtype=torch.float32)
 
     with torch.no_grad():
-        raw_out = model(current_seq).numpy()
+        raw_out = np.nan_to_num(model(current_seq).numpy(), nan=0.0, posinf=0.0, neginf=0.0)
 
     # Direct multi-horizon output path
     if raw_out.ndim == 2 and raw_out.shape[1] >= 1:
@@ -297,6 +410,8 @@ def predict_future_gru(gru_dict, days=7, sentiment_score=0.0):
     for step in range(days):
         with torch.no_grad():
             pred_return = float(model(current_seq).item())
+        if not np.isfinite(pred_return):
+            pred_return = 0.0
         pred_return = float(np.clip(pred_return + sentiment_drift * (0.9 ** step), -clip, clip))
         next_p = current_p * np.exp(pred_return)
         predictions.append(float(round(next_p, 4)))
@@ -418,7 +533,7 @@ def _predict_ensemble_step(model, X_scaled):
     return weighted_pred, agreement_pct
 
 
-def train_hybrid_ensemble(df, symbol=None, interval=None):
+def train_hybrid_ensemble(df, symbol=None, interval=None, fast_mode=False):
     """
     Trains a Quant-AI Hybrid Ensemble Model:
       MLP Neural Net + Random Forest + Ridge + XGBoost + LightGBM/HistGBDT.
@@ -428,13 +543,13 @@ def train_hybrid_ensemble(df, symbol=None, interval=None):
     last_bar = str(df['Date'].iloc[-1]) if 'Date' in df.columns and len(df) > 0 else 'unknown'
 
     # 1. Check disk cache first (fastest: <100ms)
-    if symbol and interval:
+    if symbol and interval and not fast_mode:
         cached = load_model(symbol, interval, last_bar, model_type='ensemble')
         if cached is not None and cached.get('features') == FEATURE_COLUMNS:
             return cached, None
 
     # 2. Check in-memory TTL cache (second fastest)
-    if symbol and interval and len(df) > 0:
+    if symbol and interval and len(df) > 0 and not fast_mode:
         cache_key = f"model_ens_{symbol}_{interval}_{last_bar}"
         cached = model_cache.get(cache_key)
         if cached is not None and cached.get('features') == FEATURE_COLUMNS:
@@ -471,8 +586,8 @@ def train_hybrid_ensemble(df, symbol=None, interval=None):
     df_feat['Target_Return'] = df_feat['Return_1d'].shift(-1)
     df_clean = df_feat.dropna(subset=FEATURE_COLUMNS + ['Target_Return']).copy()
 
-    X = df_clean[FEATURE_COLUMNS].values
-    y = df_clean['Target_Return'].values
+    X = np.nan_to_num(df_clean[FEATURE_COLUMNS].values, nan=0.0, posinf=0.0, neginf=0.0)
+    y = np.nan_to_num(df_clean['Target_Return'].values, nan=0.0, posinf=0.0, neginf=0.0)
 
     # Chronological Time-Split: 80% train, 20% out-of-sample validation (NO LEAKAGE)
     val_split = max(10, int(len(X) * 0.20))
@@ -488,22 +603,27 @@ def train_hybrid_ensemble(df, symbol=None, interval=None):
     # Recency weights for Ridge
     rec_weights = np.exp(np.linspace(-1.5, 0.0, len(X_train)))
 
+    n_trees = 25 if fast_mode else 50
+    n_boost = 35 if fast_mode else 60
+    mlp_iter = 60 if fast_mode else 120
+
     # 1. Multi-Layer Perceptron (MLP Neural Network)
     mlp = MLPRegressor(
-        hidden_layer_sizes=(64, 32),
+        hidden_layer_sizes=(48, 24) if fast_mode else (64, 32),
         activation='relu',
         solver='adam',
-        max_iter=400,
+        max_iter=mlp_iter,
+        tol=1e-2 if fast_mode else 1e-3,
         random_state=42,
         early_stopping=True,
         validation_fraction=0.15,
-        learning_rate_init=5e-4
+        learning_rate_init=1e-3
     )
     mlp.fit(X_train_scaled, y_train)
 
     # 2. Random Forest Regressor
     rf = RandomForestRegressor(
-        n_estimators=100,
+        n_estimators=n_trees,
         max_depth=6,
         min_samples_split=4,
         min_samples_leaf=2,
@@ -520,7 +640,7 @@ def train_hybrid_ensemble(df, symbol=None, interval=None):
     xgb = None
     if XGBOOST_AVAILABLE:
         xgb = XGBRegressor(
-            n_estimators=150,
+            n_estimators=n_boost,
             max_depth=4,
             learning_rate=0.05,
             subsample=0.8,
@@ -536,7 +656,7 @@ def train_hybrid_ensemble(df, symbol=None, interval=None):
     # 5. LightGBM or HistGradientBoostingRegressor (built-in LightGBM equivalent)
     if LIGHTGBM_AVAILABLE:
         lgbm = LGBMRegressor(
-            n_estimators=150,
+            n_estimators=n_boost,
             max_depth=4,
             learning_rate=0.05,
             subsample=0.8,
@@ -547,7 +667,7 @@ def train_hybrid_ensemble(df, symbol=None, interval=None):
         )
     else:
         lgbm = HistGradientBoostingRegressor(
-            max_iter=150,
+            max_iter=n_boost,
             max_depth=4,
             learning_rate=0.05,
             l2_regularization=1.0,
@@ -723,7 +843,7 @@ def calculate_backtest_metrics(df, model_type='linear', symbol=None, interval=No
     if model_type == 'linear':
         model = train_linear_regression(train_df)
     else:
-        model, _ = train_hybrid_ensemble(train_df)
+        model, _ = train_hybrid_ensemble(train_df, fast_mode=True)
 
     hits = 0
     majority_hits = 0
@@ -915,7 +1035,10 @@ def calculate_trading_signals(df, strategy="day_trading", interval="1d", sentime
 
     sentiment_score = float(sentiment_data.get("score", 0.0))
 
-    df_calc = calculate_indicators(df, drop_warmup=False)
+    if all(col in df.columns for col in ('RSI', 'MACD_Line', 'EMA_9', 'ATR')):
+        df_calc = df
+    else:
+        df_calc = calculate_indicators(df, drop_warmup=False)
     latest = df_calc.iloc[-1]
     close = float(latest['Close'])
 

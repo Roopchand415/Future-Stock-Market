@@ -1,21 +1,14 @@
-import { useState, useEffect } from 'react'
-import { Wallet, TrendingUp, TrendingDown, RotateCcw, CheckCircle2 } from 'lucide-react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
+import axios from 'axios'
+import { Wallet, TrendingUp, TrendingDown, RotateCcw, CheckCircle2, RefreshCw, Database, Lock, LogIn, UserPlus } from 'lucide-react'
 
-const STORAGE_KEY = 'paper_trading_wallet_v1'
 const INITIAL_BALANCE = 10000
 
-function loadWallet() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) return JSON.parse(raw)
-  } catch {
-    // ignore storage errors
-  }
-  return { balance: INITIAL_BALANCE, openTrades: [], closedTrades: [] }
-}
-
-export default function PaperTrading({ symbol, livePrice, riskLevels, marketStatus }) {
-  const [wallet, setWallet] = useState(loadWallet)
+export default function PaperTrading({ symbol, livePrice, riskLevels, marketStatus, authToken, authUser, onSelectSymbol, onOpenAuth }) {
+  const [wallet, setWallet] = useState({ balance: INITIAL_BALANCE, openTrades: [], closedTrades: [] })
+  const [coinPrices, setCoinPrices] = useState({})
+  const [loadingPrices, setLoadingPrices] = useState(false)
+  const [dbSynced, setDbSynced] = useState(false)
   const [direction, setDirection] = useState('LONG')
   const [amountUsd, setAmountUsd] = useState(1000)
   const [stopLoss, setStopLoss] = useState('')
@@ -26,26 +19,119 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
   const isMarketOpen = marketStatus ? marketStatus.is_open : true
   const canTradeNow = isMarketOpen || allowAfterHours
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(wallet))
-    } catch {
-      // ignore storage errors
+  const authHeaders = useMemo(
+    () => (authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+    [authToken]
+  )
+
+  // Clear/reset wallet state on sign-out and load isolated personal wallet when signed in
+  const syncFromDatabase = useCallback(async () => {
+    if (!authToken) {
+      setWallet({ balance: INITIAL_BALANCE, openTrades: [], closedTrades: [] })
+      setDbSynced(false)
+      return
     }
-  }, [wallet])
+    try {
+      const res = await axios.get('/api/paper/wallet', { headers: authHeaders })
+      if (res.data && typeof res.data.balance === 'number') {
+        setWallet({
+          balance: res.data.balance,
+          openTrades: res.data.openTrades || [],
+          closedTrades: res.data.closedTrades || [],
+        })
+        setDbSynced(true)
+      }
+    } catch {
+      setDbSynced(false)
+    }
+  }, [authHeaders, authToken])
+
+  useEffect(() => {
+    syncFromDatabase()
+  }, [syncFromDatabase])
+
+  // Keep current active symbol's livePrice immediately updated in coinPrices map
+  useEffect(() => {
+    if (symbol && livePrice > 0) {
+      setCoinPrices((prev) => ({ ...prev, [symbol]: livePrice }))
+    }
+  }, [symbol, livePrice])
+
+  // Fetch live prices for ALL open-position coins simultaneously
+  const uniqueOpenSymbols = useMemo(() => {
+    const syms = new Set(wallet.openTrades.map((t) => t.symbol))
+    if (symbol) syms.add(symbol)
+    return Array.from(syms)
+  }, [wallet.openTrades, symbol])
+
+  const fetchAllOpenCoinPrices = useCallback(async () => {
+    if (uniqueOpenSymbols.length === 0) return
+    setLoadingPrices(true)
+    try {
+      const res = await axios.get(`/api/prices?symbols=${encodeURIComponent(uniqueOpenSymbols.join(','))}`)
+      if (res.data?.prices) {
+        setCoinPrices((prev) => ({ ...prev, ...res.data.prices }))
+      }
+    } catch {
+      // ignore transient polling failure
+    } finally {
+      setLoadingPrices(false)
+    }
+  }, [uniqueOpenSymbols])
+
+  useEffect(() => {
+    fetchAllOpenCoinPrices()
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchAllOpenCoinPrices()
+      }
+    }, 10000)
+    return () => clearInterval(id)
+  }, [fetchAllOpenCoinPrices])
 
   const computeUnrealizedPnL = (trade) => {
-    const refPrice = trade.symbol === symbol && livePrice > 0 ? livePrice : trade.entryPrice
+    const fetched = coinPrices[trade.symbol]
+    const activeMatch = trade.symbol === symbol && livePrice > 0 ? livePrice : null
+    const liveRate = activeMatch || (fetched > 0 ? fetched : null)
+    const refPrice = liveRate || trade.entryPrice
     const pct =
       trade.direction === 'LONG'
         ? (refPrice - trade.entryPrice) / trade.entryPrice
         : (trade.entryPrice - refPrice) / trade.entryPrice
     return {
       currentPrice: refPrice,
+      hasLivePrice: Boolean(liveRate),
       pnlUsd: trade.amountUsd * pct,
       pnlPct: pct * 100
     }
   }
+
+  // Group open trades by coin so user immediately sees which coins are in profit vs loss
+  const perCoinSummary = useMemo(() => {
+    const map = {}
+    for (const t of wallet.openTrades) {
+      const { currentPrice, hasLivePrice, pnlUsd } = computeUnrealizedPnL(t)
+      if (!map[t.symbol]) {
+        map[t.symbol] = {
+          symbol: t.symbol,
+          count: 0,
+          totalSize: 0,
+          pnlUsd: 0,
+          currentPrice,
+          hasLivePrice,
+        }
+      }
+      map[t.symbol].count += 1
+      map[t.symbol].totalSize += t.amountUsd
+      map[t.symbol].pnlUsd += pnlUsd
+      map[t.symbol].currentPrice = currentPrice
+      map[t.symbol].hasLivePrice = map[t.symbol].hasLivePrice || hasLivePrice
+    }
+    return Object.values(map).map((c) => ({
+      ...c,
+      pnlPct: c.totalSize > 0 ? (c.pnlUsd / c.totalSize) * 100 : 0,
+    }))
+  }, [wallet.openTrades, coinPrices, symbol, livePrice])
 
   const handleAutoFillRisk = () => {
     if (!riskLevels) return
@@ -53,7 +139,7 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
     if (riskLevels.take_profit_1) setTakeProfit(String(Number(riskLevels.take_profit_1).toFixed(2)))
   }
 
-  const handleOpenTrade = (e) => {
+  const handleOpenTrade = async (e) => {
     e.preventDefault()
     if (!canTradeNow) {
       setFeedback({
@@ -76,43 +162,98 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
       return
     }
 
-    const newTrade = {
-      id: Date.now(),
-      symbol,
-      direction,
-      amountUsd: amt,
-      units: amt / livePrice,
-      entryPrice: livePrice,
-      stopLoss: stopLoss ? Number(stopLoss) : null,
-      takeProfit: takeProfit ? Number(takeProfit) : null,
-      openedAt: new Date().toLocaleTimeString()
+    try {
+      const res = await axios.post(
+        '/api/paper/trade',
+        {
+          symbol,
+          direction,
+          amountUsd: amt,
+          entryPrice: livePrice,
+          stopLoss: stopLoss ? Number(stopLoss) : null,
+          takeProfit: takeProfit ? Number(takeProfit) : null,
+        },
+        { headers: authHeaders }
+      )
+      if (res.data?.wallet) {
+        setWallet({
+          balance: res.data.wallet.balance,
+          openTrades: res.data.wallet.openTrades || [],
+          closedTrades: res.data.wallet.closedTrades || [],
+        })
+        setDbSynced(true)
+      }
+      setFeedback({
+        type: 'success',
+        text: `Saved to database: ${direction} ${symbol} ($${amt.toFixed(2)} @ $${livePrice.toFixed(2)}).`
+      })
+    } catch (err) {
+      const msg = err.response?.data?.error
+      if (msg) {
+        setFeedback({ type: 'error', text: msg })
+        return
+      }
+      // Offline fallback if backend unreachable
+      const newTrade = {
+        id: Date.now(),
+        symbol,
+        direction,
+        amountUsd: amt,
+        units: amt / livePrice,
+        entryPrice: livePrice,
+        stopLoss: stopLoss ? Number(stopLoss) : null,
+        takeProfit: takeProfit ? Number(takeProfit) : null,
+        openedAt: new Date().toLocaleString()
+      }
+      setWallet((prev) => ({
+        ...prev,
+        balance: Number((prev.balance - amt).toFixed(2)),
+        openTrades: [newTrade, ...prev.openTrades]
+      }))
+      setDbSynced(false)
+      setFeedback({
+        type: 'success',
+        text: `Opened locally: ${direction} ${symbol} ($${amt.toFixed(2)} @ $${livePrice.toFixed(2)}).`
+      })
     }
-
-    setWallet((prev) => ({
-      ...prev,
-      balance: Number((prev.balance - amt).toFixed(2)),
-      openTrades: [newTrade, ...prev.openTrades]
-    }))
-    setFeedback({
-      type: 'success',
-      text: `Opened ${direction} ${symbol} position ($${amt.toFixed(2)} @ $${livePrice.toFixed(2)}).`
-    })
   }
 
-  const handleCloseTrade = (tradeId) => {
+  const handleCloseTrade = async (tradeId) => {
     const trade = wallet.openTrades.find((t) => t.id === tradeId)
     if (!trade) return
     const { currentPrice, pnlUsd, pnlPct } = computeUnrealizedPnL(trade)
-    const returned = Math.max(0, trade.amountUsd + pnlUsd)
 
+    try {
+      const res = await axios.post(
+        `/api/paper/trade/${tradeId}/close`,
+        { exitPrice: currentPrice },
+        { headers: authHeaders }
+      )
+      if (res.data?.wallet) {
+        setWallet({
+          balance: res.data.wallet.balance,
+          openTrades: res.data.wallet.openTrades || [],
+          closedTrades: res.data.wallet.closedTrades || [],
+        })
+        setDbSynced(true)
+        setFeedback({
+          type: 'success',
+          text: `Closed ${trade.symbol} @ $${currentPrice.toFixed(2)} (Saved to DB).`
+        })
+        return
+      }
+    } catch {
+      // fallback below if offline
+    }
+
+    const returned = Math.max(0, trade.amountUsd + pnlUsd)
     const closed = {
       ...trade,
       exitPrice: currentPrice,
       realizedPnL: Number(pnlUsd.toFixed(2)),
       realizedPct: Number(pnlPct.toFixed(2)),
-      closedAt: new Date().toLocaleTimeString()
+      closedAt: new Date().toLocaleString()
     }
-
     setWallet((prev) => ({
       balance: Number((prev.balance + returned).toFixed(2)),
       openTrades: prev.openTrades.filter((t) => t.id !== tradeId),
@@ -120,7 +261,22 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
     }))
   }
 
-  const handleResetWallet = () => {
+  const handleResetWallet = async () => {
+    try {
+      const res = await axios.post('/api/paper/reset', {}, { headers: authHeaders })
+      if (res.data) {
+        setWallet({
+          balance: res.data.balance,
+          openTrades: res.data.openTrades || [],
+          closedTrades: res.data.closedTrades || [],
+        })
+        setDbSynced(true)
+        setFeedback({ type: 'success', text: 'Database paper trading wallet reset to $10,000.00.' })
+        return
+      }
+    } catch {
+      // local fallback
+    }
     setWallet({ balance: INITIAL_BALANCE, openTrades: [], closedTrades: [] })
     setFeedback({ type: 'success', text: 'Paper trading wallet reset to $10,000.00.' })
   }
@@ -128,9 +284,31 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
   const totalOpenMargin = wallet.openTrades.reduce((acc, t) => acc + t.amountUsd, 0)
   const totalUnrealized = wallet.openTrades.reduce((acc, t) => acc + computeUnrealizedPnL(t).pnlUsd, 0)
   const totalEquity = wallet.balance + totalOpenMargin + totalUnrealized
-  const totalRealized = wallet.closedTrades.reduce((acc, t) => acc + t.realizedPnL, 0)
-  const wins = wallet.closedTrades.filter((t) => t.realizedPnL > 0).length
+  const totalRealized = wallet.closedTrades.reduce((acc, t) => acc + (t.realizedPnL || 0), 0)
+  const wins = wallet.closedTrades.filter((t) => (t.realizedPnL || 0) > 0).length
   const winRate = wallet.closedTrades.length > 0 ? (wins / wallet.closedTrades.length) * 100 : 0
+
+  if (!authToken) {
+    return (
+      <div className="card" style={{ textAlign: 'center', padding: '2.5rem 1.5rem' }}>
+        <Lock size={34} color="#3b82f6" style={{ margin: '0 auto 0.75rem' }} />
+        <h3 style={{ margin: '0 0 0.5rem 0', fontSize: '1.15rem' }}>
+          Sign In Required for Secure Isolated Paper Trading
+        </h3>
+        <p style={{ margin: '0 auto 1.25rem', maxWidth: '520px', fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}>
+          To ensure complete user privacy and server-validated trade integrity, every paper-trading wallet, open position, and profit/loss history is strictly isolated to your authenticated account.
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <button type="button" onClick={() => onOpenAuth?.('login')} className="btn">
+            <LogIn size={15} /> Sign In to Trade
+          </button>
+          <button type="button" onClick={() => onOpenAuth?.('register')} className="btn btn-secondary">
+            <UserPlus size={15} /> Register Free Account
+          </button>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
@@ -146,6 +324,19 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
           <span className="metric-label">Total Equity</span>
           <div className="metric-value" style={{ fontSize: '1.5rem', marginTop: '0.3rem', color: '#60a5fa' }}>
             ${totalEquity.toFixed(2)}
+          </div>
+        </div>
+        <div className="card">
+          <span className="metric-label">Open Unrealized PnL</span>
+          <div
+            className="metric-value"
+            style={{
+              fontSize: '1.5rem',
+              marginTop: '0.3rem',
+              color: totalUnrealized >= 0 ? 'var(--success)' : 'var(--danger)'
+            }}
+          >
+            {totalUnrealized >= 0 ? '+' : ''}${totalUnrealized.toFixed(2)}
           </div>
         </div>
         <div className="card">
@@ -172,11 +363,27 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
       {/* Order Entry Form */}
       <div className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
             <Wallet size={18} color="#3b82f6" />
             <h3 style={{ margin: 0, fontSize: '1.05rem' }}>
               Paper Trade Execution — {symbol} (${livePrice ? livePrice.toFixed(2) : '0.00'})
             </h3>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.3rem',
+                fontSize: '0.7rem',
+                fontWeight: 'bold',
+                padding: '0.15rem 0.5rem',
+                borderRadius: '6px',
+                background: dbSynced ? 'rgba(59,130,246,0.15)' : 'rgba(212,167,44,0.15)',
+                color: dbSynced ? '#60a5fa' : '#d4a72c'
+              }}
+            >
+              <Database size={11} />
+              {dbSynced ? 'SQLite DB Saved' : 'Local Cache'}
+            </span>
             {marketStatus && (
               <span
                 style={{
@@ -358,6 +565,79 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
         )}
       </div>
 
+      {/* Multi-Coin Profit & Loss Overview (All Open Coins) */}
+      {perCoinSummary.length > 0 && (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <h3 style={{ margin: 0, fontSize: '1rem' }}>
+              All Coins Profit / Loss Monitor ({perCoinSummary.length} active assets)
+            </h3>
+            <button
+              onClick={fetchAllOpenCoinPrices}
+              disabled={loadingPrices}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                background: 'rgba(255,255,255,0.06)',
+                border: '1px solid var(--border)',
+                color: 'var(--text-primary)',
+                borderRadius: '6px',
+                padding: '0.25rem 0.6rem',
+                fontSize: '0.75rem',
+                cursor: 'pointer'
+              }}
+            >
+              <RefreshCw size={12} /> {loadingPrices ? 'Refreshing...' : 'Refresh All Prices'}
+            </button>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.75rem' }}>
+            {perCoinSummary.map((coin) => {
+              const inProfit = coin.pnlUsd >= 0
+              return (
+                <div
+                  key={coin.symbol}
+                  onClick={() => onSelectSymbol?.(coin.symbol)}
+                  style={{
+                    background: inProfit ? 'rgba(16,185,129,0.08)' : 'rgba(239,68,68,0.08)',
+                    border: `1px solid ${inProfit ? 'rgba(16,185,129,0.35)' : 'rgba(239,68,68,0.35)'}`,
+                    borderRadius: '8px',
+                    padding: '0.75rem',
+                    cursor: onSelectSymbol ? 'pointer' : 'default'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ fontSize: '0.95rem' }}>{coin.symbol}</strong>
+                    <span
+                      style={{
+                        fontSize: '0.68rem',
+                        fontWeight: 'bold',
+                        padding: '0.12rem 0.45rem',
+                        borderRadius: '4px',
+                        background: inProfit ? 'rgba(16,185,129,0.2)' : 'rgba(239,68,68,0.2)',
+                        color: inProfit ? '#10b981' : '#ef4444'
+                      }}
+                    >
+                      {inProfit ? 'IN PROFIT ▲' : 'IN LOSS ▼'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.35rem' }}>
+                    Live Rate: <strong style={{ color: 'var(--text-primary)' }}>${coin.currentPrice.toFixed(2)}</strong>
+                    {coin.hasLivePrice ? ' • LIVE' : ' • ENTRY'}
+                  </div>
+                  <div style={{ fontSize: '0.9rem', fontWeight: 'bold', marginTop: '0.3rem', color: inProfit ? '#10b981' : '#ef4444' }}>
+                    {inProfit ? '+' : ''}${coin.pnlUsd.toFixed(2)} ({inProfit ? '+' : ''}{coin.pnlPct.toFixed(2)}%)
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                    {coin.count} position(s) • ${coin.totalSize.toFixed(2)} allocated
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Open Positions */}
       <div className="card" style={{ overflowX: 'auto' }}>
         <h3 style={{ margin: '0 0 0.75rem 0', fontSize: '1rem' }}>Open Positions ({wallet.openTrades.length})</h3>
@@ -366,34 +646,76 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
             No open paper positions. Place an order above to simulate a trade.
           </div>
         ) : (
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem', textAlign: 'left' }}>
+          <table className="data-table">
             <thead>
-              <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-secondary)' }}>
-                <th style={{ padding: '0.5rem' }}>Symbol</th>
-                <th style={{ padding: '0.5rem' }}>Side</th>
-                <th style={{ padding: '0.5rem' }}>Size</th>
-                <th style={{ padding: '0.5rem' }}>Entry</th>
-                <th style={{ padding: '0.5rem' }}>Current</th>
-                <th style={{ padding: '0.5rem' }}>Unrealized PnL</th>
-                <th style={{ padding: '0.5rem' }}>Action</th>
+              <tr>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Size</th>
+                <th>Entry Rate</th>
+                <th>Live Rate</th>
+                <th>SL / TP</th>
+                <th>Unrealized PnL</th>
+                <th>Status</th>
+                <th>Opened</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody>
               {wallet.openTrades.map((t) => {
-                const { currentPrice, pnlUsd, pnlPct } = computeUnrealizedPnL(t)
+                const { currentPrice, hasLivePrice, pnlUsd, pnlPct } = computeUnrealizedPnL(t)
+                const inProfit = pnlUsd >= 0
                 return (
-                  <tr key={t.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                    <td style={{ padding: '0.5rem', fontWeight: 'bold' }}>{t.symbol}</td>
-                    <td style={{ padding: '0.5rem', color: t.direction === 'LONG' ? '#10b981' : '#ef4444', fontWeight: '600' }}>
+                  <tr key={t.id}>
+                    <td style={{ fontWeight: 'bold' }}>
+                      <button
+                        type="button"
+                        onClick={() => onSelectSymbol?.(t.symbol)}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: '#60a5fa',
+                          fontWeight: 'bold',
+                          cursor: onSelectSymbol ? 'pointer' : 'default',
+                          padding: 0
+                        }}
+                      >
+                        {t.symbol}
+                      </button>
+                    </td>
+                    <td style={{ color: t.direction === 'LONG' ? '#10b981' : '#ef4444', fontWeight: '600' }}>
                       {t.direction}
                     </td>
-                    <td style={{ padding: '0.5rem' }}>${t.amountUsd.toFixed(2)}</td>
-                    <td style={{ padding: '0.5rem' }}>${t.entryPrice.toFixed(2)}</td>
-                    <td style={{ padding: '0.5rem' }}>${currentPrice.toFixed(2)}</td>
-                    <td style={{ padding: '0.5rem', fontWeight: 'bold', color: pnlUsd >= 0 ? '#10b981' : '#ef4444' }}>
-                      {pnlUsd >= 0 ? '+' : ''}${pnlUsd.toFixed(2)} ({pnlPct >= 0 ? '+' : ''}{pnlPct.toFixed(2)}%)
+                    <td>${t.amountUsd.toFixed(2)}</td>
+                    <td>${t.entryPrice.toFixed(2)}</td>
+                    <td>
+                      ${currentPrice.toFixed(2)}{' '}
+                      <span style={{ fontSize: '0.68rem', color: hasLivePrice ? '#10b981' : 'var(--text-muted)' }}>
+                        {hasLivePrice ? 'LIVE' : 'EST'}
+                      </span>
                     </td>
-                    <td style={{ padding: '0.5rem' }}>
+                    <td style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                      {t.stopLoss ? `SL $${Number(t.stopLoss).toFixed(2)}` : '—'} / {t.takeProfit ? `TP $${Number(t.takeProfit).toFixed(2)}` : '—'}
+                    </td>
+                    <td style={{ fontWeight: 'bold', color: inProfit ? '#10b981' : '#ef4444' }}>
+                      {inProfit ? '+' : ''}${pnlUsd.toFixed(2)} ({inProfit ? '+' : ''}{pnlPct.toFixed(2)}%)
+                    </td>
+                    <td>
+                      <span
+                        style={{
+                          fontSize: '0.68rem',
+                          fontWeight: 'bold',
+                          padding: '0.12rem 0.4rem',
+                          borderRadius: '4px',
+                          background: inProfit ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.18)',
+                          color: inProfit ? '#10b981' : '#ef4444'
+                        }}
+                      >
+                        {inProfit ? 'PROFIT' : 'LOSS'}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{t.openedAt}</td>
+                    <td>
                       <button
                         onClick={() => handleCloseTrade(t.id)}
                         style={{
@@ -422,28 +744,30 @@ export default function PaperTrading({ symbol, livePrice, riskLevels, marketStat
       {wallet.closedTrades.length > 0 && (
         <div className="card" style={{ overflowX: 'auto' }}>
           <h3 style={{ margin: '0 0 0.75rem 0', fontSize: '1rem' }}>Closed Trade History ({wallet.closedTrades.length})</h3>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem', textAlign: 'left' }}>
+          <table className="data-table">
             <thead>
-              <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-secondary)' }}>
-                <th style={{ padding: '0.5rem' }}>Symbol</th>
-                <th style={{ padding: '0.5rem' }}>Side</th>
-                <th style={{ padding: '0.5rem' }}>Entry</th>
-                <th style={{ padding: '0.5rem' }}>Exit</th>
-                <th style={{ padding: '0.5rem' }}>Realized PnL</th>
-                <th style={{ padding: '0.5rem' }}>Closed</th>
+              <tr>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Size</th>
+                <th>Entry</th>
+                <th>Exit</th>
+                <th>Realized PnL</th>
+                <th>Closed</th>
               </tr>
             </thead>
             <tbody>
-              {wallet.closedTrades.slice(0, 15).map((t) => (
-                <tr key={t.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                  <td style={{ padding: '0.5rem', fontWeight: 'bold' }}>{t.symbol}</td>
-                  <td style={{ padding: '0.5rem', color: t.direction === 'LONG' ? '#10b981' : '#ef4444' }}>{t.direction}</td>
-                  <td style={{ padding: '0.5rem' }}>${t.entryPrice.toFixed(2)}</td>
-                  <td style={{ padding: '0.5rem' }}>${t.exitPrice.toFixed(2)}</td>
-                  <td style={{ padding: '0.5rem', fontWeight: 'bold', color: t.realizedPnL >= 0 ? '#10b981' : '#ef4444' }}>
-                    {t.realizedPnL >= 0 ? '+' : ''}${t.realizedPnL.toFixed(2)} ({t.realizedPct >= 0 ? '+' : ''}{t.realizedPct.toFixed(2)}%)
+              {wallet.closedTrades.slice(0, 25).map((t) => (
+                <tr key={t.id}>
+                  <td style={{ fontWeight: 'bold' }}>{t.symbol}</td>
+                  <td style={{ color: t.direction === 'LONG' ? '#10b981' : '#ef4444' }}>{t.direction}</td>
+                  <td>${t.amountUsd.toFixed(2)}</td>
+                  <td>${t.entryPrice.toFixed(2)}</td>
+                  <td>${Number(t.exitPrice || 0).toFixed(2)}</td>
+                  <td style={{ fontWeight: 'bold', color: (t.realizedPnL || 0) >= 0 ? '#10b981' : '#ef4444' }}>
+                    {(t.realizedPnL || 0) >= 0 ? '+' : ''}${Number(t.realizedPnL || 0).toFixed(2)} ({(t.realizedPct || 0) >= 0 ? '+' : ''}{Number(t.realizedPct || 0).toFixed(2)}%)
                   </td>
-                  <td style={{ padding: '0.5rem', color: 'var(--text-secondary)' }}>{t.closedAt}</td>
+                  <td style={{ color: 'var(--text-secondary)' }}>{t.closedAt}</td>
                 </tr>
               ))}
             </tbody>

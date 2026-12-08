@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react'
 import axios from 'axios'
-import { Search, Activity, TrendingUp, DollarSign, BarChart2, Star, ShieldAlert, Target, Award, Plus, Trash2, Cpu, GitCompare, Wallet } from 'lucide-react'
+import { Search, Activity, TrendingUp, DollarSign, BarChart2, Star, ShieldAlert, Target, Award, Plus, Trash2, Cpu, GitCompare, Wallet, Database, LogIn, UserPlus, LogOut, ShieldCheck } from 'lucide-react'
 import MarketChatbot from './components/MarketChatbot'
 import PaperTrading from './components/PaperTrading'
+import DatabaseSecurityPanel from './components/DatabaseSecurityPanel'
 
 const StockChart = lazy(() => import('./components/StockChart'))
 const TradingViewWidget = lazy(() => import('./components/TradingViewWidget'))
@@ -28,7 +29,34 @@ function App() {
   const [loadingCompare, setLoadingCompare] = useState(false)
   const [modelAgreementPct, setModelAgreementPct] = useState(null)
   const [manualDirection, setManualDirection] = useState('auto') // 'auto' | 'BUY' | 'SELL'
-  const [activeTab, setActiveTab] = useState('overview') // 'overview' | 'signals' | 'compare' | 'paper'
+  const [activeTab, setActiveTab] = useState('overview') // 'overview' | 'signals' | 'compare' | 'paper' | 'db_security'
+  const [authTabMode, setAuthTabMode] = useState('login')
+  const [predError, setPredError] = useState(null)
+  const [authToken, setAuthToken] = useState(() => {
+    try { return localStorage.getItem('fs_auth_token') || null } catch { return null }
+  })
+  const [authUser, setAuthUser] = useState(() => {
+    try {
+      const raw = localStorage.getItem('fs_auth_user')
+      return raw ? JSON.parse(raw) : null
+    } catch { return null }
+  })
+
+  const handleAuthChange = (token, user) => {
+    setAuthToken(token)
+    setAuthUser(user)
+    try {
+      if (token && user) {
+        localStorage.setItem('fs_auth_token', token)
+        localStorage.setItem('fs_auth_user', JSON.stringify(user))
+      } else {
+        localStorage.removeItem('fs_auth_token')
+        localStorage.removeItem('fs_auth_user')
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   // Request cancellation refs
   const abortControllerRef = useRef(null)
@@ -56,12 +84,33 @@ function App() {
     }
   }, [watchlist])
 
-  const toggleWatchlist = (sym) => {
+  // Sync watchlist from SQLite database ONLY when authenticated
+  useEffect(() => {
+    if (!authToken) return
+    const headers = { Authorization: `Bearer ${authToken}` }
+    axios.get('/api/watchlist', { headers })
+      .then((res) => {
+        if (Array.isArray(res.data?.watchlist) && res.data.watchlist.length > 0) {
+          setWatchlist(res.data.watchlist)
+        }
+      })
+      .catch(() => { /* keep local watchlist */ })
+  }, [authToken])
+
+  const toggleWatchlist = async (sym) => {
     const cleanSym = sym.toUpperCase()
-    if (watchlist.includes(cleanSym)) {
+    const removing = watchlist.includes(cleanSym)
+    if (removing) {
       setWatchlist(watchlist.filter(s => s !== cleanSym))
     } else {
       setWatchlist([...watchlist, cleanSym])
+    }
+    if (!authToken) return
+    const headers = { Authorization: `Bearer ${authToken}` }
+    if (removing) {
+      try { await axios.delete(`/api/watchlist/${cleanSym}`, { headers }) } catch {}
+    } else {
+      try { await axios.post('/api/watchlist', { symbol: cleanSym }, { headers }) } catch {}
     }
   }
 
@@ -129,6 +178,7 @@ function App() {
     predAbortRef.current = controller
 
     setLoadingPred(true)
+    setPredError(null)
     try {
       const res = await axios.get(`/api/predict/${symbol}?model=${modelType}&interval=${selectedInterval}`, {
         signal: controller.signal
@@ -137,10 +187,11 @@ function App() {
       setBacktestMetrics(res.data.backtest_metrics)
       setPredictionRiskLevels(res.data.risk_levels)
       setModelAgreementPct(res.data.model_agreement_pct ?? null)
+      setViewMode('analytics')
     } catch (err) {
       if (axios.isCancel(err) || err.name === 'CanceledError') return
       console.error(err)
-      alert("Prediction failed: " + (err.response?.data?.error || "Check backend connection"))
+      setPredError("Prediction failed: " + (err.response?.data?.error || "Check backend connection"))
     } finally {
       setLoadingPred(false)
     }
@@ -154,15 +205,20 @@ function App() {
 
     setLoadingGru(true)
     setGruResult(null)
+    setPredError(null)
     try {
       const res = await axios.get(`/api/predict/gru?symbol=${symbol}&interval=${selectedInterval}`, {
         signal: controller.signal
       })
       setGruResult(res.data)
+      if (Array.isArray(res.data?.predictions) && res.data.predictions.length > 0 && res.data.predictions[0].date) {
+        setPredictions(res.data.predictions)
+      }
+      setViewMode('analytics')
     } catch (err) {
       if (axios.isCancel(err) || err.name === 'CanceledError') return
       console.error(err)
-      alert("GRU prediction failed: " + (err.response?.data?.error || "Check backend / PyTorch installed"))
+      setPredError("GRU prediction failed: " + (err.response?.data?.error || "Check backend / data availability"))
     } finally {
       setLoadingGru(false)
     }
@@ -176,6 +232,7 @@ function App() {
 
     setLoadingCompare(true)
     setCompareResult(null)
+    setPredError(null)
     try {
       const res = await axios.get(`/api/compare/${symbol}?interval=${selectedInterval}`, {
         signal: controller.signal
@@ -184,7 +241,7 @@ function App() {
     } catch (err) {
       if (axios.isCancel(err) || err.name === 'CanceledError') return
       console.error(err)
-      alert("Model comparison failed: " + (err.response?.data?.error || "Check backend connection"))
+      setPredError("Model comparison failed: " + (err.response?.data?.error || "Check backend connection"))
     } finally {
       setLoadingCompare(false)
     }
@@ -335,6 +392,61 @@ function App() {
             </div>
             <button type="submit" className="btn">Search</button>
           </form>
+
+          {/* Header Account / Auth Controls (Always Visible) */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+            {authUser ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('db_security')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    height: '36px',
+                    padding: '0 0.7rem',
+                    borderRadius: '8px',
+                    border: '1px solid rgba(16,185,129,0.35)',
+                    background: 'rgba(16,185,129,0.12)',
+                    color: '#10b981',
+                    fontSize: '0.76rem',
+                    fontWeight: '600',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <ShieldCheck size={14} />
+                  {authUser.username} ({String(authUser.role || 'analyst').toUpperCase()})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAuthChange(null, null)}
+                  className="btn btn-ghost btn-sm"
+                  title="Sign Out"
+                >
+                  <LogOut size={13} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => { setAuthTabMode('login'); setActiveTab('db_security') }}
+                  className="btn btn-secondary btn-sm"
+                >
+                  <LogIn size={13} /> Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAuthTabMode('register'); setActiveTab('db_security') }}
+                  className="btn btn-sm"
+                  style={{ background: '#3b82f6', color: '#fff' }}
+                >
+                  <UserPlus size={13} /> Register
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
 
@@ -395,45 +507,80 @@ function App() {
         )}
       </div>
 
-      {error && <div className="error">{error}</div>}
+      {/* Always-Visible Section Navigation Tabs */}
+      <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1.25rem', flexWrap: 'wrap', borderBottom: '1px solid var(--border)', paddingBottom: '0.75rem' }}>
+        {[
+          { id: 'overview', label: 'Overview & Forecast', icon: <Activity size={15} /> },
+          { id: 'signals', label: 'AI Signals & Risk', icon: <ShieldAlert size={15} /> },
+          { id: 'compare', label: 'Model Compare', icon: <GitCompare size={15} /> },
+          { id: 'paper', label: 'Paper Trading', icon: <Wallet size={15} /> },
+          { id: 'db_security', label: 'Database & Security', icon: <Database size={15} /> }
+        ].map((tab) => (
+          <button
+            key={tab.id}
+            onClick={() => setActiveTab(tab.id)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.45rem',
+              padding: '0.5rem 0.95rem',
+              borderRadius: '8px',
+              border: activeTab === tab.id ? 'none' : '1px solid var(--border)',
+              background: activeTab === tab.id ? 'var(--accent)' : 'var(--bg-card)',
+              color: activeTab === tab.id ? '#fff' : 'var(--text-secondary)',
+              fontWeight: activeTab === tab.id ? '700' : '500',
+              fontSize: '0.84rem',
+              cursor: 'pointer'
+            }}
+          >
+            {tab.icon}
+            {tab.label}
+          </button>
+        ))}
+      </div>
 
-      {loading ? (
+      {/* Independent Tabs (Always Accessible Even While Market Data Loads) */}
+      {activeTab === 'db_security' && (
+        <div style={{ marginBottom: '1.25rem' }}>
+          <DatabaseSecurityPanel
+            authToken={authToken}
+            authUser={authUser}
+            onAuthChange={handleAuthChange}
+            initialAuthMode={authTabMode}
+          />
+        </div>
+      )}
+
+      {activeTab === 'paper' && (
+        <div style={{ marginBottom: '1.25rem' }}>
+          <PaperTrading
+            symbol={data?.symbol || symbol}
+            livePrice={livePrice}
+            riskLevels={activeRiskLevels}
+            marketStatus={data?.market_status}
+            authToken={authToken}
+            authUser={authUser}
+            onSelectSymbol={(sym) => {
+              fetchData(sym, selectedInterval)
+              setActiveTab('overview')
+            }}
+            onOpenAuth={(mode) => {
+              setAuthTabMode(mode || 'login')
+              setActiveTab('db_security')
+            }}
+          />
+        </div>
+      )}
+
+      {activeTab !== 'db_security' && activeTab !== 'paper' && error && <div className="error">{error}</div>}
+
+      {activeTab !== 'db_security' && activeTab !== 'paper' && (loading ? (
         <div style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-secondary)' }}>
           <Activity className="animate-spin" size={32} style={{ margin: '0 auto 1rem' }} />
           <div>Retrieving market data & computing quantitative indicators...</div>
         </div>
       ) : data ? (
         <>
-          {/* Section Navigation Tabs */}
-          <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1.25rem', flexWrap: 'wrap', borderBottom: '1px solid var(--border)', paddingBottom: '0.75rem' }}>
-            {[
-              { id: 'overview', label: 'Overview & Forecast', icon: <Activity size={15} /> },
-              { id: 'signals', label: 'AI Signals & Risk', icon: <ShieldAlert size={15} /> },
-              { id: 'compare', label: 'Model Compare', icon: <GitCompare size={15} /> },
-              { id: 'paper', label: 'Paper Trading', icon: <Wallet size={15} /> }
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.45rem',
-                  padding: '0.5rem 0.95rem',
-                  borderRadius: '8px',
-                  border: activeTab === tab.id ? 'none' : '1px solid var(--border)',
-                  background: activeTab === tab.id ? 'var(--accent)' : 'var(--bg-card)',
-                  color: activeTab === tab.id ? '#fff' : 'var(--text-secondary)',
-                  fontWeight: activeTab === tab.id ? '700' : '500',
-                  fontSize: '0.84rem',
-                  cursor: 'pointer'
-                }}
-              >
-                {tab.icon}
-                {tab.label}
-              </button>
-            ))}
-          </div>
 
           {/* Key Metric Header Cards (Always Visible) */}
           <div className="grid">
@@ -790,6 +937,11 @@ function App() {
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', margin: 0 }}>
               Generates a 7-day direct path return forecast with 95% dynamic EWMA volatility confidence corridors, validated via leak-free walk-forward testing.
             </p>
+            {predError && (
+              <div className="banner-error" style={{ marginTop: '0.85rem', marginBottom: 0 }}>
+                {predError}
+              </div>
+            )}
 
             {/* Model Comparison Table */}
             {compareResult && compareResult.models && (
@@ -1006,14 +1158,8 @@ function App() {
             </div>
           )}
 
-          {/* TAB 4: Paper Trading */}
-          {activeTab === 'paper' && (
-            <div style={{ marginTop: '1.25rem' }}>
-              <PaperTrading symbol={data.symbol} livePrice={livePrice} riskLevels={activeRiskLevels} marketStatus={data.market_status} />
-            </div>
-          )}
         </>
-      ) : null}
+      ) : null)}
 
       {/* Platform Disclaimer Footer */}
       <footer style={{ marginTop: '3rem', textAlign: 'center', padding: '1.5rem', color: 'var(--text-secondary)', fontSize: '0.78rem', borderTop: '1px solid var(--border)' }}>
